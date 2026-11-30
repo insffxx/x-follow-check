@@ -1,4 +1,4 @@
-"""v1.3 端到端（含 v1.1 全部场景 + 场景 C 一键清理）：真实 Chromium 加载插件，合成 x.com 单页应用 + 合成 Following 接口。不访问真实 X。
+"""v1.4 端到端（新增场景 D 一键取关：单个 + 限速批量 ≤20、限流/回弹/停止自动停）。v1.3 端到端（含 v1.1 全部场景 + 场景 C 一键清理）：真实 Chromium 加载插件，合成 x.com 单页应用 + 合成 Following 接口。不访问真实 X。
 场景 A：接口可用 → 不滚动页面直接读完；第二次发现取关；「去取关」直接跳主页并高亮按钮，用户点后自动标已处理；「下一个」。
 场景 B：接口 404 → 自动改用滚动列表方式。
 """
@@ -11,7 +11,7 @@ CHROME = _found[-1] if _found else None  # None = Playwright's bundled Chromium
 N = 260
 QID = 'TESTqueryId_Following1'
 BEARER = 'AAAAAAAAAAAAAAAAAAAAAtestbearer' + 'x' * 60
-S = {'follows': {i for i in range(N) if i % 3 == 0}, 'unfollowed_by_me': set(), 'api_ok': True, 'api_calls': 0, 'need_feature': True, 'auth_ok': True, 'no_spam': {6}, 'acts': [], 'dialogs': []}
+S = {'follows': {i for i in range(N) if i % 3 == 0}, 'unfollowed_by_me': set(), 'api_ok': True, 'api_calls': 0, 'need_feature': True, 'auth_ok': True, 'no_spam': {6}, 'acts': [], 'dialogs': [], 'unf': []}
 
 MAINJS = 'var a={queryId:"%s",operationName:"Following",operationType:"query"};var b="%s";' % (QID, BEARER)
 
@@ -47,7 +47,7 @@ function following(main){
   }
   window.onscroll=render; render();
 }
-const PST={}; window.__NO_SPAM=new Set(__NOSPAM__);
+const PST={}; window.__NO_SPAM=new Set(__NOSPAM__); window.__RL=new Set(); window.__REVERT=new Set();
 function act(p){ fetch('/__act/'+p); }
 function profile(main,i){
   setTimeout(()=>{ if(location.pathname!=='/u'+i) return;
@@ -56,7 +56,15 @@ function profile(main,i){
     const fbtn=st.blocked?'<button data-testid="'+(1000+i)+'-unblock">已屏蔽</button>':'<button id="fb" data-testid="'+(1000+i)+(following?'-unfollow':'-follow')+'">'+(following?'正在关注':'关注')+'</button>';
     main.innerHTML='<div style="height:500px">banner</div><div data-testid="UserName"><span>User '+i+'</span><span>@u'+i+'</span></div>'+fbtn+'<button data-testid="userActions" aria-label="更多" id="more">…</button>';
     const fb=document.getElementById('fb');
-    if(fb) fb.onclick=()=>{ if(!confirm('取消关注 @u'+i+'?')) return; GONE.add(i); fetch('/__unfollow/'+i); fb.setAttribute('data-testid',(1000+i)+'-follow'); fb.textContent='关注'; };
+    if(fb) fb.onclick=()=>{ if(!fb.getAttribute('data-testid').endsWith('-unfollow')) return;
+      const sh=document.createElement('div'); sh.setAttribute('role','dialog');
+      sh.innerHTML='<div>要取消关注 @u'+i+' 吗？</div><button data-testid="confirmationSheetConfirm">取消关注</button><button data-testid="confirmationSheetCancel">取消</button>';
+      sh.querySelector('[data-testid=confirmationSheetCancel]').onclick=()=>sh.remove();
+      sh.querySelector('[data-testid=confirmationSheetConfirm]').onclick=()=>{ sh.remove();
+        if(window.__RL.has(i)){ const t=document.createElement('div'); t.setAttribute('data-testid','toast'); t.textContent='你目前无法取消关注更多账号，请稍后再试。'; document.body.appendChild(t); setTimeout(()=>t.remove(),3000); return; }
+        GONE.add(i); fetch('/__unfollow/'+i); fb.setAttribute('data-testid',(1000+i)+'-follow'); fb.textContent='关注';
+        if(window.__REVERT.has(i)) setTimeout(()=>{ fb.setAttribute('data-testid',(1000+i)+'-unfollow'); fb.textContent='正在关注'; },500); };
+      setTimeout(()=>document.body.appendChild(sh),200); };
     document.getElementById('more').onclick=()=>{
       const m=document.createElement('div'); m.setAttribute('role','menu'); m.style.cssText='position:fixed;top:100px;right:320px;background:#fff;border:1px solid #ccc';
       m.innerHTML='<div role="menuitem" id="mi-l">从列表中添加/移除 @u'+i+'</div><div role="menuitem" data-testid="block" id="mi-b">屏蔽 @u'+i+'</div><div role="menuitem" data-testid="report" id="mi-r">举报 @u'+i+'</div><div role="menuitem">复制链接</div>';
@@ -138,7 +146,7 @@ async def main():
             if u.startswith('https://x.com/__act/'):
                 S['acts'].append(urllib.parse.unquote(u.split('/__act/', 1)[1])); return await r.fulfill(status=200, body='ok')
             if u.startswith('https://x.com/__unfollow/'):
-                return await r.fulfill(status=200, body='ok')
+                S['unf'].append(int(u.rsplit('/', 1)[1])); return await r.fulfill(status=200, body='ok')
             if re.match(r'https://x\.com/', u):
                 return await r.fulfill(status=200, content_type='text/html', body=app_html())
             return await r.abort()
@@ -189,6 +197,7 @@ async def main():
         check(urllib.parse.urlparse(page.url).path == '/u250' and hl and hl['id'] == '1250-unfollow' and 0 <= hl['top'] and hl['bottom'] <= 900, f'直接打开 @u250 主页并高亮「正在关注」: {cur} {hl}')
         check(await page.evaluate('window.__marker') == 42, '单页内跳转，页面没有整页刷新')
         await page.click('#fb')
+        await page.click('[data-testid="confirmationSheetConfirm"]')
         for _ in range(20):
             await asyncio.sleep(0.25)
             if '已取关' in await root.locator('#curt').inner_text(): break
@@ -255,6 +264,63 @@ async def main():
         check('已扫到列表底部' in prog3 and f'共关注 {N-1} 人' in prog3 and f'没回关你的 {N-1-(len(S["follows"]))} 人' in prog3, '接口不可用时自动改用滚动方式并扫完整')
         t3 = await root.locator('#t-nbv').inner_text()
         check(f'（{sum(1 for i in range(N) if i % 4 and i not in (250, 3))}）' in t3, '滚动方式也能识别蓝V（u3 已清理计入已处理）: ' + t3)
+
+        # 场景 D：一键取关（单个 + 限速批量，最多 20 人，遇限流/回弹/停止就停）
+        sw = ctx.service_workers[0] if ctx.service_workers else await ctx.wait_for_event('serviceworker')
+        await sw.evaluate("new Promise(r=>chrome.storage.local.set({'xfc:e2eGapMs':[300,600]},r))")
+        async def undone():
+            return await root.locator('.row:not(.done)').evaluate_all("els=>els.map(e=>e.dataset.h)")
+        async def cur_wait(word, n=240):
+            for _ in range(n):
+                await asyncio.sleep(0.25)
+                t = await root.locator('#curt').inner_text()
+                if word in t: return t
+            return await root.locator('#curt').inner_text()
+        def nid(h): return int(h.lstrip('@u'))
+        check(await root.locator('#bulk').is_visible(), '「没回关我」名单显示「一键取关」按钮')
+        await root.locator('.tab[data-t="unf"]').click()
+        check(not await root.locator('#bulk').is_visible(), '「取关了我」名单不显示批量取关')
+        await root.locator('.tab[data-t="nfb"]').click()
+        # D1 单个：确认后替你点「正在关注→取消关注」，自动标已处理
+        h1 = (await undone())[0]; n_unf = len(S['unf']); nd = len(S['dialogs'])
+        await root.locator(f'.row[data-h="{h1}"] [data-a="unf1"]').click()
+        t = await cur_wait('已标记')
+        check(len(S['dialogs']) == nd + 1 and '取消关注' in S['dialogs'][-1], '单个取关先弹确认框')
+        check('已取关' in t and S['unf'][n_unf:] == [nid(h1)] and h1 not in await undone(), f'单个一键取关 {h1} 完成并标记已处理: {t}')
+        # D1b 确认框点取消 → 不动
+        h2 = (await undone())[0]; S['reject_next'] = True; n_unf = len(S['unf'])
+        await root.locator(f'.row[data-h="{h2}"] [data-a="unf1"]').click(); await asyncio.sleep(2.5)
+        check(len(S['unf']) == n_unf and h2 in await undone(), '单个取关点取消就什么都不做')
+        # D2 批量：第 8 个遇到 X 限流提示 → 前 7 个取关后停下，第 8 个不标记
+        lst = await undone(); await page.evaluate(f"window.__RL=new Set([{nid(lst[7])}])"); n_unf = len(S['unf']); nd = len(S['dialogs'])
+        await root.locator('#bulk').click()
+        t = await cur_wait('已停下', 400); print('  批量1:', t)
+        check(len(S['dialogs']) == nd + 1 and '20 人' in S['dialogs'][-1] and 'X 规则' in S['dialogs'][-1], '批量开始前确认框写明人数与风险')
+        check(S['unf'][n_unf:] == [nid(h) for h in lst[:7]], '按名单顺序取关前 7 人 ' + str(S['unf'][n_unf:]))
+        check('无法取消关注' in t and '本次已取关 7 人' in t and lst[7] in await undone(), '遇到 X 限流提示立即停下，没生效的不标记')
+        await asyncio.sleep(3.2)
+        # D3 取关后按钮又变回「正在关注」（软限流）→ 停下、不标记
+        lst = await undone(); await page.evaluate(f"window.__RL=new Set(); window.__REVERT=new Set([{nid(lst[0])}])")
+        await root.locator('#bulk').click()
+        t = await cur_wait('已停下', 200); print('  批量2:', t)
+        check('又变回' in t and '本次已取关 0 人' in t and lst[0] in await undone(), '取关后被 X 退回时停下，不标记已处理')
+        # D4 正常跑：一次最多 20 人（上一位被 X 退回、仍显示「正在关注」→ 这次照常取关）
+        await page.evaluate("window.__REVERT=new Set()")
+        lst = await undone(); n_unf = len(S['unf'])
+        await root.locator('#bulk').click()
+        t = await cur_wait('完成', 600); print('  批量3:', t)
+        left = await undone()
+        check('本次已取关 20 人' in t and S['unf'][n_unf:] == [nid(h) for h in lst[:20]] and left[0] == lst[20], '一次最多处理 20 人，第 21 人留着')
+        # D5 中途点停止
+        n_unf = len(S['unf'])
+        await root.locator('#bulk').click()
+        for _ in range(200):
+            await asyncio.sleep(0.1)
+            if len(S['unf']) >= n_unf + 2: break
+        await root.locator('#stop').click()
+        t = await cur_wait('已停下', 100); await asyncio.sleep(2); print('  批量4:', t)
+        check('你点了停止' in t and len(S['unf']) - n_unf in (2, 3), f'点停止后不再继续（本次 {len(S["unf"]) - n_unf} 人）')
+        check(not await root.locator('#bulk').is_disabled(), '停止后可以再次开始')
         check(not errors, '页面无报错 ' + str(errors))
         await page.evaluate("history.pushState({},'','/home'); dispatchEvent(new PopStateEvent('popstate'))")
         await asyncio.sleep(0.6)

@@ -1,6 +1,8 @@
 /* X 回关检查 · 页面面板
  * 扫描：优先直接读取 X 网页版自己用的「正在关注」数据（不用滚动页面）；读不到时自动改用滚动列表方式。
- * 定位：直接打开对方主页并高亮「正在关注」按钮，你自己点它取关；插件不会替你关注或取关任何人。
+ * 定位：点名字直接打开对方主页并高亮「正在关注」按钮，你自己点它取关。
+ * 一键取关（「没回关我」「非蓝V」）：每行可单个取关（先确认）；顶部「一键取关」一次最多 20 人、每人间隔随机 30–60 秒，
+ *   用的是 X 主页自带的「正在关注 → 取消关注」按钮；遇到限流、验证码或取关没生效就自动停下。插件不会替你关注任何人。
  * 一键清理（仅「取关了我」）：确认后在对方主页依次点 X 自带的「从列表中添加/移除」「屏蔽」「举报→垃圾信息」，一次一人。
  */
 (() => {
@@ -11,6 +13,8 @@
   const delay = (ms) => new Promise((r) => setTimeout(r, ms));
   const SCROLL = { maxRounds: 2500, idleLimit: 12, intervalMs: 1050 };
   const API = { pageSize: 100, gapMs: 900, maxPages: 120 };
+  // 批量取关：X 规则禁止批量/激进取关，这里刻意限量、限速，出任何异常立即停。
+  const BULK = { max: 20, gapMin: 30000, gapMax: 60000 };
   const DEFAULT_BEARER = 'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
   const FEATURES = {
     rweb_video_screen_enabled: false, profile_label_improvements_pcf_label_in_post_enabled: true,
@@ -106,6 +110,7 @@
 .sm.go{border-color:#f91880;color:#f91880;font-weight:600}
 .sm.cl{border-color:#f4212e;background:#f4212e;color:#fff;font-weight:600}
 .sm:disabled{opacity:.45;cursor:default}
+.btn.red{background:#f4212e;border-color:#f4212e;color:#fff}
 .empty{padding:28px 16px;text-align:center;color:#536471;font-size:13px;line-height:1.7}
 </style>
 <button class="fab" id="fab">回关检查</button>
@@ -118,6 +123,7 @@
       <button class="btn pri" id="scan">重新扫描</button>
       <button class="btn" id="stop" disabled>停止</button>
       <button class="btn" id="csv">导出表格</button>
+      <button class="btn red" id="bulk" title="按当前名单顺序取关最多 20 人，每人间隔 30–60 秒，可随时点「停止」">一键取关</button>
     </div>
     <div class="pbar" id="pbar"><i id="pfill"></i></div>
     <div class="prog" id="prog"></div>
@@ -174,6 +180,9 @@
     $('scan').disabled = busy || !me;
     $('stop').disabled = !job;
     $('csv').disabled = !data || !data.lastScanAt;
+    $('bulk').style.display = ui.tab === 'unf' ? 'none' : '';
+    $('bulk').disabled = !!job || !data || !data.lastScanAt || !me;
+    $('next').disabled = !!job && (job.kind === 'bulk' || job.kind === 'unf1');
     const done = (data && data.done) || {};
     const nNfb = data ? X.nonFollowers(data).filter((u) => !done['nfb:' + u.key]).length : 0;
     const nUnf = data ? new Set((data.unfollowEvents || []).filter((e) => !done['unf:' + e.key]).map((e) => e.key)).size : 0;
@@ -202,7 +211,8 @@
       const cur = focus && focus.key === r.key;
       return `<div class="row${r.done ? ' done' : ''}${cur ? ' cur1' : ''}" data-k="${esc(r.key)}" data-d="${esc(r.doneKey)}" data-h="${esc(r.handle)}">
   <div class="who" data-a="go" title="打开主页"><div class="nm">${esc(r.name)}</div><div class="hd2">${esc(r.handle)}${tag}</div></div>
-  ${ui.tab === 'unf' && !r.done ? '<button class="sm cl" data-a="clean" title="从你的列表中移除 + 屏蔽 + 举报为垃圾信息（会先让你确认）"' + (job && job.kind === 'clean' ? ' disabled' : '') + '>一键清理</button>' : '<button class="sm go" data-a="go">去取关</button>'}
+  ${ui.tab === 'unf' ? (!r.done ? '<button class="sm cl" data-a="clean" title="从你的列表中移除 + 屏蔽 + 举报为垃圾信息（会先让你确认）"' + (job && job.kind === 'clean' ? ' disabled' : '') + '>一键清理</button>' : '<button class="sm go" data-a="go">去取关</button>')
+    : (!r.done ? '<button class="sm cl" data-a="unf1" title="打开主页并替你点「正在关注 → 取消关注」（会先让你确认）"' + (job && (job.kind === 'bulk' || job.kind === 'unf1') ? ' disabled' : '') + '>一键取关</button>' : '<button class="sm go" data-a="go">去主页</button>')}
   <button class="sm" data-a="done">${r.done ? '撤销' : '已处理'}</button>
 </div>`;
     }).join('');
@@ -556,6 +566,104 @@
     job = null; render();
   }
 
+  // ---------- 一键取关：替你点 X 主页自带的「正在关注 → 取消关注」 ----------
+  const RISK_RE = /稍后再试|过于频繁|太频繁|达到.{0,6}上限|rate.?limit|try again later|too many|something went wrong|出错了|无法取消关注|unable to unfollow/i;
+  function riskSignal() {
+    if (/^\/(account\/access|i\/flow\/login|login|logout)\b/.test(location.pathname)) return 'X 跳到了验证/登录页';
+    if (document.querySelector('iframe[src*="arkose"], iframe[src*="captcha"], iframe[src*="challenge"]')) return 'X 要求做人机验证';
+    const t = [...document.querySelectorAll('[data-testid="toast"], [role="alert"]')].filter(vis).map(txt).join(' ');
+    return t && RISK_RE.test(t) ? 'X 提示：' + t.slice(0, 60) : '';
+  }
+  const isFollowBtn = (b) => !!b && /-follow$/.test(b.getAttribute('data-testid') || '');
+  async function unfollowOne(name, live) {
+    await spaGo('/' + name);
+    const btn = await waitFor(() => !live() || profileFollowBtn(name), 10000);
+    if (!live()) return { stopped: true };
+    if (!btn) return { ok: false, msg: '主页没打开，或没找到关注按钮' };
+    if (isFollowBtn(btn)) return { ok: true, already: true, msg: '之前已经取关了' };
+    let risk = riskSignal(); if (risk) return { ok: false, risk: true, msg: risk };
+    btn.click();
+    const conf = await waitFor(() => {
+      const c = document.querySelector('[data-testid="confirmationSheetConfirm"]');
+      if (c && vis(c)) return c;
+      return isFollowBtn(profileFollowBtn(name)) ? 'flipped' : (riskSignal() ? 'risk' : null);
+    }, 5000);
+    if (!live()) return { stopped: true };
+    if (conf === 'risk') return { ok: false, risk: true, msg: riskSignal() || 'X 拒绝了这次操作' };
+    if (!conf) return { ok: false, msg: '点了「正在关注」，但没出现「取消关注」确认框' };
+    if (conf !== 'flipped') conf.click();
+    const res = await waitFor(() => (riskSignal() && 'risk') || (isFollowBtn(profileFollowBtn(name)) && 'ok'), 8000);
+    if (res !== 'ok') return { ok: false, risk: true, msg: res === 'risk' ? riskSignal() : '点了取消关注，但按钮没变成「关注」，X 可能限制了取关' };
+    await delay(1500); // X 限流时常常先显示成功、随后又变回「正在关注」
+    risk = riskSignal();
+    if (risk || !isFollowBtn(profileFollowBtn(name))) return { ok: false, risk: true, msg: risk || '取关后按钮又变回「正在关注」，X 可能限制了取关' };
+    return { ok: true, msg: '已取关' };
+  }
+  async function bumpCount(n) {
+    const now = Date.now(); const log = ((await store.get('xfc:unfLog')) || []).filter((t) => now - t < 864e5);
+    for (let i = 0; i < n; i++) log.push(now);
+    await store.set('xfc:unfLog', log); return log.length;
+  }
+  async function todayCount() { const now = Date.now(); return ((await store.get('xfc:unfLog')) || []).filter((t) => now - t < 864e5).length; }
+
+  async function unfollowNow(key, handle) {
+    if (job) { prog(job.kind === 'scan' ? '正在扫描，扫完再取关。' : '正在处理别的操作，请先点「停止」。'); return; }
+    const name = handle.replace(/^@/, '');
+    if (!confirm(`取消关注 @${name}？`)) return;
+    const token = {};
+    job = { kind: 'unf1', stop: false, token };
+    const live = () => job && job.token === token && !job.stop;
+    focus = { key, handle, state: 'clean', msg: '正在打开主页并取关…' };
+    clearHl(); render();
+    let r; try { r = await unfollowOne(name, live); } catch (e) { r = { ok: false, msg: '出错：' + (e && e.message || e) }; }
+    if (!job || job.token !== token) return;
+    if (r.stopped) { focus.msg = '已停止'; }
+    else if (r.ok) { await markDone(key, true, true); if (!r.already) await bumpCount(1); focus.msg = `<b>${r.msg}</b>，已标记为已处理`; }
+    else { hl(profileFollowBtn(name) || (mainCol() && mainCol().querySelector('[data-testid="userActions"]'))); focus.msg = '⚠️ ' + esc(r.msg) + '<br>没标记为已处理，请你看一下页面（已用红框标出）'; }
+    job = null; render();
+  }
+
+  async function bulkUnfollow() {
+    if (job || ui.tab === 'unf') return;
+    const list = rows().filter((r) => !r.done).slice(0, BULK.max);
+    if (!list.length) { prog('当前名单里没有要取关的人。'); return; }
+    const gap = (await store.get('xfc:e2eGapMs')) || [BULK.gapMin, BULK.gapMax];
+    const today = await todayCount();
+    const tabName = ui.tab === 'nbv' ? '非蓝V' : '没回关我';
+    if (!confirm(`从「${tabName}」名单${ui.q ? '（按当前搜索）' : ''}自上而下取关 ${list.length} 人：\n` +
+      list.slice(0, 5).map((r) => '· ' + r.handle).join('\n') + (list.length > 5 ? `\n…等 ${list.length} 人` : '') +
+      `\n\n每人间隔随机 ${Math.round(gap[0] / 1000)}–${Math.round(gap[1] / 1000)} 秒，大约要 ${Math.ceil(list.length * (gap[0] + gap[1]) / 2 / 60000)} 分钟；随时可点「停止」。` +
+      `\n过去 24 小时已用插件取关 ${today} 人。\n\n注意：X 规则不允许批量、激进地取关，过多可能被限流或临时锁号；遇到限流、验证码或取关没生效会自动停下。确定开始吗？`)) return;
+    const token = {};
+    job = { kind: 'bulk', stop: false, token };
+    const live = () => job && job.token === token && !job.stop;
+    let done = 0, skipped = 0, why = '';
+    focus = { key: list[0].key, handle: list[0].handle, state: 'clean', msg: '' };
+    clearHl(); render();
+    for (let i = 0; i < list.length; i++) {
+      const r0 = list[i];
+      if (!live()) { why = '你点了停止'; break; }
+      focus.key = r0.key; focus.handle = r0.handle; focus.msg = `第 ${i + 1}/${list.length} 个：正在取关…`; render();
+      let r; try { r = await unfollowOne(r0.handle.replace(/^@/, ''), live); } catch (e) { r = { ok: false, msg: '出错：' + (e && e.message || e) }; }
+      if (r.stopped || !live()) { why = '你点了停止'; break; }
+      if (!r.ok) { why = r.msg; hl(profileFollowBtn(r0.handle.replace(/^@/, ''))); break; }
+      await markDone(r0.key, true, true);
+      if (r.already) { skipped++; continue; }
+      done++; await bumpCount(1);
+      if (i === list.length - 1) break;
+      const wait = gap[0] + Math.random() * Math.max(0, gap[1] - gap[0]);
+      for (let left = wait; left > 0 && live(); left -= 250) {
+        focus.msg = `第 ${i + 1}/${list.length} 个 <b>已取关</b>；${Math.ceil(left / 1000)} 秒后取关下一个`;
+        renderFocus(); await delay(Math.min(250, left));
+      }
+    }
+    if (!job || job.token !== token) return;
+    const sum = `本次已取关 ${done} 人` + (skipped ? `，${skipped} 人之前已取关` : '');
+    focus.msg = why ? `⚠️ 已停下：${esc(why)}<br>${sum}。${why === '你点了停止' ? '' : '建议过几个小时再继续，别马上重试。'}` : `<b>完成</b>：${sum}，都已标记为已处理。`;
+    prog(sum, null);
+    job = null; render();
+  }
+
   function nextTarget() {
     const list = rows().filter((r) => !r.done && (!focus || r.key !== focus.key));
     return list[0] || null;
@@ -611,6 +719,7 @@
   $('close').onclick = () => { ui.open = false; $('panel').classList.remove('open'); };
   $('scan').onclick = scan;
   $('stop').onclick = () => { if (job) job.stop = true; if (job && (job.kind === 'go' || job.kind === 'clean')) { job = null; focus = null; clearHl(); render(); } };
+  $('bulk').onclick = bulkUnfollow;
   $('csv').onclick = exportCsv;
   $('next').onclick = () => { const n = nextTarget(); if (n) go(n.key, n.handle); else { focus = null; prog('这一页的人都处理完了。'); render(); } };
   $('q').oninput = (e) => { ui.q = e.target.value; render(); };
@@ -622,6 +731,7 @@
     const row = b.closest('.row');
     if (b.dataset.a === 'go') go(row.dataset.k, row.dataset.h);
     else if (b.dataset.a === 'clean') clean(row.dataset.k, row.dataset.h);
+    else if (b.dataset.a === 'unf1') unfollowNow(row.dataset.k, row.dataset.h);
     else if (b.dataset.a === 'done') { await markDone(row.dataset.k); render(); }
   });
 
