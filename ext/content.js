@@ -11,10 +11,15 @@
   window.__xfcLoaded = true;
   const X = window.XFC;
   const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 标签页切到后台时 Chrome 会把页面计时器压到 1 分钟才跑一次（倒计时"不动"）。后台时改由扩展后台计时，不受影响。
+  const bgSleep = (ms) => new Promise((r) => {
+    try { chrome.runtime.sendMessage({ type: 'xfc-sleep', ms }, () => { void chrome.runtime.lastError; r(); }); } catch (e) { setTimeout(r, ms); }
+  });
+  const nap = (ms) => (document.hidden ? bgSleep(ms) : delay(ms));
   const SCROLL = { maxRounds: 2500, idleLimit: 12, intervalMs: 1050 };
   const API = { pageSize: 100, gapMs: 900, maxPages: 120 };
   // 批量取关：X 规则禁止批量/激进取关，这里刻意限量、限速，出任何异常立即停。
-  const BULK = { max: 20, gapMin: 30000, gapMax: 60000 };
+  const BULK = { max: 20, gapMin: 10000, gapMax: 15000 }; // 主人 2026-12-02 要求 10–15 秒一个
   const DEFAULT_BEARER = 'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
   const FEATURES = {
     rweb_video_screen_enabled: false, profile_label_improvements_pcf_label_in_post_enabled: true,
@@ -227,15 +232,44 @@
   }
 
   // ---------- 扫描方式一：直接读取数据（不滚动） ----------
-  async function discover(force) {
-    const cached = await store.get('xfc:api');
+  async function discover(force, op = 'Following') {
+    const sk = op === 'Following' ? 'xfc:api' : 'xfc:api:' + op;
+    const cached = await store.get(sk);
     if (!force && cached && cached.queryId && Date.now() - cached.at < 7 * 864e5) return cached;
     const urls = [...document.querySelectorAll('script[src]')].map((s) => s.src).filter((u) => u.startsWith('https://abs.twimg.com/'));
-    const res = await new Promise((r) => chrome.runtime.sendMessage({ type: 'xfc-discover', op: 'Following', urls }, (v) => r(v || {})));
+    const res = await new Promise((r) => chrome.runtime.sendMessage({ type: 'xfc-discover', op, urls }, (v) => r(v || {})));
     if (!res.queryId) return null;
     const out = { queryId: res.queryId, bearer: res.bearer || DEFAULT_BEARER, features: (cached && cached.queryId === res.queryId && cached.features) || null, at: Date.now() };
-    await store.set('xfc:api', out);
+    await store.set(sk, out);
     return out;
+  }
+
+  // 向 X 服务器查"我现在是否还关注他"：true 仍关注 / false 已取关 / null 查不了（接口变了、限流等，退回看页面）
+  async function apiFollowing(name) {
+    try {
+      const api = await discover(false, 'UserByScreenName');
+      if (!api) return null;
+      const features = Object.assign({}, FEATURES, api.features || {});
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const vars = { screen_name: name, withSafetyModeUserFields: true };
+        const url = `/i/api/graphql/${api.queryId}/UserByScreenName?variables=${encodeURIComponent(JSON.stringify(vars))}&features=${encodeURIComponent(JSON.stringify(features))}`;
+        const r = await fetch(url, { credentials: 'include', cache: 'no-store', headers: {
+          authorization: 'Bearer ' + api.bearer, 'x-csrf-token': cookie('ct0') || '',
+          'x-twitter-active-user': 'yes', 'x-twitter-auth-type': 'OAuth2Session', 'x-twitter-client-language': 'zh-cn', 'content-type': 'application/json' } });
+        const text = await r.text();
+        if (r.status === 400) {
+          const miss = X.missingFeatures(text);
+          if (miss.length) { miss.forEach((f) => { features[f] = true; }); api.features = Object.assign(api.features || {}, Object.fromEntries(miss.map((f) => [f, true]))); await store.set('xfc:api:UserByScreenName', api); continue; }
+        }
+        if (!r.ok) return null;
+        const res = (((JSON.parse(text) || {}).data || {}).user || {}).result || {};
+        if (String((res.legacy || {}).screen_name || (res.core || {}).screen_name || name).toLowerCase() !== name.toLowerCase()) return null;
+        const v = res.relationship_perspectives && typeof res.relationship_perspectives.following === 'boolean'
+          ? res.relationship_perspectives.following : (res.legacy && typeof res.legacy.following === 'boolean' ? res.legacy.following : null);
+        return v;
+      }
+    } catch (e) { /* 查不了就看页面 */ }
+    return null;
   }
 
   async function apiPage(api, userId, cursor) {
@@ -468,7 +502,7 @@
   };
   const vis = (el) => !!el && el.getClientRects().length > 0;
   const txt = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-  async function waitFor(fn, ms = 4000) { const t0 = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t0 > ms) return null; await delay(150); } }
+  async function waitFor(fn, ms = 4000) { const t0 = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t0 > ms) return null; await nap(150); } }
   const byText = (root, sel, re) => [...root.querySelectorAll(sel)].find((el) => vis(el) && re.test(txt(el))) || null;
   const topDialog = () => { const d = [...document.querySelectorAll('[role="dialog"]')].filter(vis); return d[d.length - 1] || null; };
   const mainCol = () => document.querySelector('[data-testid="primaryColumn"]');
@@ -601,21 +635,37 @@
     if (conf === 'risk') return { ok: false, risk: true, msg: riskSignal() || 'X 拒绝了这次操作' };
     if (!conf) return { ok: false, msg: '点了「正在关注」，但没出现「取消关注」确认框' };
     if (conf !== 'flipped') conf.click();
-    const res = await waitFor(() => (riskSignal() && 'risk') || (isFollowBtn(profileFollowBtn(name)) && 'ok'), 8000);
-    if (res !== 'ok') return { ok: false, risk: true, msg: res === 'risk' ? riskSignal() : '点了取消关注，但按钮没变成「关注」，X 可能限制了取关' };
-    // X 限流时常常先显示成功、随后又变回「正在关注」。观察 4 秒：读不到按钮（页面重绘）不算退回，
-    // 连续两次明确看到「正在关注」才怀疑；怀疑时重新打开主页再核一次，以 X 服务器的真实状态为准。
-    let seenUnf = 0;
-    for (let t = 0; t < 4000; t += 400) {
-      await delay(400);
+    const res = await waitFor(() => !live() || (riskSignal() && 'risk') || (isFollowBtn(profileFollowBtn(name)) && 'ok'), 5000);
+    if (res === 'risk') return { ok: false, risk: true, msg: riskSignal() || 'X 拒绝了这次操作' };
+    if (!live()) return { stopped: true };
+    // 按钮没变也先别下结论（页面可能没刷新），交给下面以 X 服务器为准核实
+    // 1) 先给页面 3 秒刷新（读不到按钮=页面在重绘，不算失败）
+    for (let t = 0; t < 3000 && followState(name) !== 'follow'; t += 400) {
+      await nap(400);
       if (!live()) return { stopped: true };
       risk = riskSignal(); if (risk) return { ok: false, risk: true, msg: risk };
-      const s = followState(name);
-      seenUnf = s === 'unfollow' ? seenUnf + 1 : (s === 'follow' ? 0 : seenUnf);
-      if (seenUnf >= 2) break;
+    }
+    // 2) 以 X 服务器为准：查 3 次（间隔约 2.5 秒）都说"仍在关注"才算被退回；页面显示不作数
+    await nap(1500); // 等 X 服务器那边落定
+    for (let k = 0; k < 3; k++) {
+      const f = await apiFollowing(name);
+      if (!live()) return { stopped: true };
+      if (f === false) return { ok: true, msg: '已取关' };
+      if (f === null) break;
+      if (k === 2) return { ok: false, risk: true, msg: '向 X 核实了 3 次，你仍在关注他，这次取关没生效，X 可能限制了取关' };
+      await nap(2500);
+    }
+    // 3) 查不了服务器时才看页面：再观察 4 秒，连续两次明确看到「正在关注」或一直读不到，就重新打开主页再核一次
+    let seenUnf = 0;
+    for (let t = 0; t < 4000 && seenUnf < 2; t += 400) {
+      await nap(400);
+      if (!live()) return { stopped: true };
+      risk = riskSignal(); if (risk) return { ok: false, risk: true, msg: risk };
+      const fs = followState(name);
+      seenUnf = fs === 'unfollow' ? seenUnf + 1 : (fs === 'follow' ? 0 : seenUnf);
     }
     if (seenUnf >= 2 || followState(name) !== 'follow') {
-      await spaGo('/home'); await delay(1200);
+      await spaGo('/home'); await nap(1200);
       if (!live()) return { stopped: true };
       await spaGo('/' + name);
       const again = await waitFor(() => !live() || followState(name), 10000);
@@ -676,10 +726,10 @@
       if (r.already) { skipped++; continue; }
       done++; await bumpCount(1);
       if (i === list.length - 1) break;
-      const wait = gap[0] + Math.random() * Math.max(0, gap[1] - gap[0]);
-      for (let left = wait; left > 0 && live(); left -= 250) {
+      const end = Date.now() + gap[0] + Math.random() * Math.max(0, gap[1] - gap[0]);
+      for (let left = end - Date.now(); left > 0 && live(); left = end - Date.now()) {
         focus.msg = `第 ${i + 1}/${list.length} 个 <b>已取关</b>；${Math.ceil(left / 1000)} 秒后取关下一个`;
-        renderFocus(); await delay(Math.min(250, left));
+        renderFocus(); await nap(Math.min(250, left));
       }
     }
     if (!job || job.token !== token) return;

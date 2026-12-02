@@ -20,6 +20,8 @@ chrome.action.onClicked.addListener(async (tab) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  // 页面在后台时替它计时（后台标签页的计时器会被 Chrome 限速）
+  if (msg && msg.type === 'xfc-sleep') { setTimeout(() => reply(true), Math.max(0, Math.min(60000, +msg.ms || 0))); return true; }
   if (!msg || msg.type !== 'xfc-discover') return;
   (async () => {
     const urls = (msg.urls || []).filter((u) => /^https:\/\/abs\.twimg\.com\/responsive-web\/client-web[^/]*\/[A-Za-z0-9._~-]+\.js$/.test(u)).slice(0, 40);

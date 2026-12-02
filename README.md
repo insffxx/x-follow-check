@@ -10,7 +10,7 @@
 
 - 点名字跳到对方主页，高亮「正在关注」按钮，由你自己点击取关；
 - 点每一行的「一键取关」，确认后由扩展替你点 X 主页上的「正在关注 → 取消关注」；
-- 点顶部的「一键取关」，按名单顺序**一次最多取关 20 人，每人间隔随机 30–60 秒**，可随时停止。
+- 点顶部的「一键取关」，按名单顺序**一次最多取关 20 人，每人间隔随机 10–15 秒**，可随时停止。
 
 扩展不会自动关注任何人。
 
@@ -20,7 +20,7 @@
 
 ## 安装
 
-1. 下载 [`dist/x-follow-check-v1.4.1.zip`](dist/x-follow-check-v1.4.1.zip)（进去后点右上角的下载按钮）。
+1. 下载 [`dist/x-follow-check-v1.4.2.zip`](dist/x-follow-check-v1.4.2.zip)（进去后点右上角的下载按钮）。
 2. 打开 `chrome://extensions`，打开右上角「开发者模式」。
 3. 把 zip 拖进页面；如果不行，就先解压，再点「加载已解压的扩展程序」，选中含 `manifest.json` 的文件夹（这个文件夹之后不要删，也不要移动）。
 
@@ -30,7 +30,7 @@
 2. 在面板里切换「没回关 / 取关了我 / 非蓝V」三个名单。
 3. 点名字会跳到对方主页并高亮「正在关注」按钮。你自己点了取关之后，会自动标成已处理；再点「下一个」继续。
 4. 「没回关」和「非蓝V」名单的每一行都有红色的「一键取关」：确认后，扩展会打开对方主页，替你点「正在关注 → 取消关注」，看到按钮变回「关注」才标成已处理。
-5. 面板顶部的「一键取关」会按当前名单（包括搜索结果）从上往下取关，一次最多 20 人，每人间隔随机 30–60 秒，开始前会确认。出现以下情况会自动停下，那个人也不会被标成已处理：
+5. 面板顶部的「一键取关」会按当前名单（包括搜索结果）从上往下取关，一次最多 20 人，每人间隔随机 10–15 秒，开始前会确认。出现以下情况会自动停下，那个人也不会被标成已处理：
    - X 提示操作太频繁或稍后再试；
    - 页面跳到验证或登录页；
    - 点了取关但按钮没变；
@@ -86,7 +86,7 @@ and highlights the "Following" button so you can unfollow yourself, or you can u
 
 - **Per row:** after confirmation, it clicks X's own "Following → Unfollow" for you.
 - **Batch (top button):** it unfollows at most **20 accounts per run**, spaced
-  30–60 s apart at random, and you can stop it at any time. It stops automatically
+  10–15 s apart at random, and you can stop it at any time. It stops automatically
   on a rate-limit or "try again later" notice, a verification or login page, or an
   unfollow that doesn't stick.
 
@@ -100,7 +100,7 @@ it, and report it as spam. It handles one account at a time and stops for manual
 completion if any step's button can't be found. Abusive reporting breaks X's rules,
 so use it only on genuine spam accounts.
 
-**Install:** download `dist/x-follow-check-v1.4.1.zip`, open `chrome://extensions`, enable
+**Install:** download `dist/x-follow-check-v1.4.2.zip`, open `chrome://extensions`, enable
 Developer mode, and drag the zip in (or unzip it and use "Load unpacked").
 
 **Privacy:** results stay in `chrome.storage.local`, and nothing is uploaded. The

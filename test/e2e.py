@@ -13,7 +13,8 @@ QID = 'TESTqueryId_Following1'
 BEARER = 'AAAAAAAAAAAAAAAAAAAAAtestbearer' + 'x' * 60
 S = {'follows': {i for i in range(N) if i % 3 == 0}, 'unfollowed_by_me': set(), 'api_ok': True, 'api_calls': 0, 'need_feature': True, 'auth_ok': True, 'no_spam': {6}, 'acts': [], 'dialogs': [], 'unf': []}
 
-MAINJS = 'var a={queryId:"%s",operationName:"Following",operationType:"query"};var b="%s";' % (QID, BEARER)
+QIDU = 'TESTqueryId_UserByName1'
+MAINJS = 'var a={queryId:"%s",operationName:"Following",operationType:"query"};var c={queryId:"%s",operationName:"UserByScreenName",operationType:"query"};var b="%s";' % (QID, QIDU, BEARER)
 
 APP = r"""<!doctype html><html><head><meta charset=utf-8><title>synthetic x</title>
 <script src="https://abs.twimg.com/responsive-web/client-web/main.test123.js"></script>
@@ -47,7 +48,7 @@ function following(main){
   }
   window.onscroll=render; render();
 }
-const PST={}; window.__NO_SPAM=new Set(__NOSPAM__); window.__RL=new Set(); window.__REVERT=new Set(); window.__FLICKER=new Set(); window.__STRAY=false;
+const PST={}; window.__NO_SPAM=new Set(__NOSPAM__); window.__RL=new Set(); window.__REVERT=new Set(); window.__FLICKER=new Set(); window.__STRAY=false; window.__STUCK=new Set();
 function act(p){ fetch('/__act/'+p); }
 function profile(main,i){
   setTimeout(()=>{ if(location.pathname!=='/u'+i) return;
@@ -62,7 +63,8 @@ function profile(main,i){
       sh.querySelector('[data-testid=confirmationSheetCancel]').onclick=()=>sh.remove();
       sh.querySelector('[data-testid=confirmationSheetConfirm]').onclick=()=>{ sh.remove();
         if(window.__RL.has(i)){ const t=document.createElement('div'); t.setAttribute('data-testid','toast'); t.textContent='你目前无法取消关注更多账号，请稍后再试。'; document.body.appendChild(t); setTimeout(()=>t.remove(),3000); return; }
-        GONE.add(i); fetch('/__unfollow/'+i); fb.setAttribute('data-testid',(1000+i)+'-follow'); fb.textContent='关注';
+        if(window.__REVERT.has(i)) fetch('/__revert/'+i);  // 服务器根本没执行取关
+        GONE.add(i); fetch('/__unfollow/'+i); if(window.__STUCK.has(i)) return; fb.setAttribute('data-testid',(1000+i)+'-follow'); fb.textContent='关注';
         if(window.__REVERT.has(i)) setTimeout(()=>{ GONE.delete(i); fb.setAttribute('data-testid',(1000+i)+'-unfollow'); fb.textContent='正在关注'; },500);
         if(window.__FLICKER.has(i)){ const html=main.innerHTML; main.innerHTML='<div style="height:500px">loading</div>'; setTimeout(()=>{ if(location.pathname==='/u'+i) profile(main,i); },2200); } };
       setTimeout(()=>document.body.appendChild(sh),200); };
@@ -137,6 +139,14 @@ async def main():
             u = r.request.url
             if u.startswith('https://abs.twimg.com/responsive-web/client-web/main.test123.js'):
                 return await r.fulfill(status=200, content_type='application/javascript', body=MAINJS, headers={'access-control-allow-origin': '*'})
+            if u.startswith('https://x.com/i/api/graphql/') and QIDU in u:
+                S['apiu_calls'] = S.get('apiu_calls', 0) + 1
+                if S.get('apiu_off'): return await r.fulfill(status=404, body='')
+                sn = json.loads(urllib.parse.parse_qs(urllib.parse.urlparse(u).query)['variables'][0])['screen_name']
+                i = int(sn.lstrip('u')); fol = i not in S['unfollowed_by_me'] and i not in (set(S['unf']) - S.setdefault('reverted', set()))
+                return await r.fulfill(status=200, content_type='application/json', body=json.dumps({'data': {'user': {'result': {'__typename': 'User', 'rest_id': str(1000 + i), 'legacy': {'screen_name': sn}, 'relationship_perspectives': {'following': fol}}}}}))
+            if u.startswith('https://x.com/__revert/'):
+                S.setdefault('reverted', set()).add(int(u.rsplit('/', 1)[1])); return await r.fulfill(status=200, body='ok')
             if u.startswith('https://x.com/i/api/graphql/'):
                 S['api_calls'] += 1
                 h = r.request.headers
@@ -304,14 +314,25 @@ async def main():
         lst = await undone(); await page.evaluate(f"window.__RL=new Set(); window.__REVERT=new Set([{nid(lst[0])}])")
         await root.locator('#bulk').click()
         t = await cur_wait('已停下', 200); print('  批量2:', t)
-        check('仍显示「正在关注」' in t and '本次已取关 0 人' in t and lst[0] in await undone(), '取关后被 X 退回时停下，不标记已处理')
+        check('仍在关注他' in t and '本次已取关 0 人' in t and lst[0] in await undone(), '取关后被 X 退回（服务器核实）时停下，不标记已处理')
+        # D3a 服务器接口查不了时，退回看页面：仍能识别被退回
+        S['apiu_off'] = True
+        await root.locator('#bulk').click()
+        t = await cur_wait('已停下', 200); print('  批量2b:', t)
+        check('仍显示「正在关注」' in t and '本次已取关 0 人' in t and lst[0] in await undone(), '接口不可用时靠页面核对，同样停下')
         # D3b 取关后页面短暂重绘读不到按钮、且下方有别人的「正在关注」推荐卡 → 不能误判成被退回
         await page.evaluate("window.__REVERT=new Set(); window.__STRAY=true")
         h3 = (await undone())[0]; await page.evaluate(f"window.__FLICKER=new Set([{nid(h3)}])"); n_unf = len(S['unf'])
         await root.locator(f'.row[data-h="{h3}"] [data-a="unf1"]').click()
         t = await cur_wait('已标记为已处理', 200); print('  重绘:', t)
         check('已取关' in t and '变回' not in t and S['unf'][n_unf:] == [nid(h3)] and h3 not in await undone(), '页面重绘/推荐卡不误报退回')
-        await page.evaluate("window.__FLICKER=new Set(); window.__STRAY=false")
+        await page.evaluate("window.__FLICKER=new Set(); window.__STRAY=false"); S['apiu_off'] = False
+        # D3c 页面一直显示「正在关注」（如页面缓存没刷新），但 X 服务器已取关 → 以服务器为准，算成功
+        h4 = (await undone())[0]; await page.evaluate(f"window.__STUCK=new Set([{nid(h4)}])"); n_unf = len(S['unf'])
+        await root.locator(f'.row[data-h="{h4}"] [data-a="unf1"]').click()
+        t = await cur_wait('已标记为已处理', 200); print('  页面卡住:', t)
+        check('已取关' in t and S['unf'][n_unf:] == [nid(h4)] and h4 not in await undone(), '页面显示没变但服务器已取关 → 判成功')
+        await page.evaluate("window.__STUCK=new Set()")
         # D4 正常跑：一次最多 20 人（上一位被 X 退回、仍显示「正在关注」→ 这次照常取关）
         await page.evaluate("window.__REVERT=new Set()")
         lst = await undone(); n_unf = len(S['unf'])
