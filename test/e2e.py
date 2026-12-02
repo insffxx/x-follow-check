@@ -47,14 +47,14 @@ function following(main){
   }
   window.onscroll=render; render();
 }
-const PST={}; window.__NO_SPAM=new Set(__NOSPAM__); window.__RL=new Set(); window.__REVERT=new Set();
+const PST={}; window.__NO_SPAM=new Set(__NOSPAM__); window.__RL=new Set(); window.__REVERT=new Set(); window.__FLICKER=new Set(); window.__STRAY=false;
 function act(p){ fetch('/__act/'+p); }
 function profile(main,i){
   setTimeout(()=>{ if(location.pathname!=='/u'+i) return;
     const st=PST[i]||(PST[i]={lists:i%2?['L1']:['L1','L2'],blocked:false});
     const following=!GONE.has(i)&&!st.blocked;
-    const fbtn=st.blocked?'<button data-testid="'+(1000+i)+'-unblock">已屏蔽</button>':'<button id="fb" data-testid="'+(1000+i)+(following?'-unfollow':'-follow')+'">'+(following?'正在关注':'关注')+'</button>';
-    main.innerHTML='<div style="height:500px">banner</div><div data-testid="UserName"><span>User '+i+'</span><span>@u'+i+'</span></div>'+fbtn+'<button data-testid="userActions" aria-label="更多" id="more">…</button>';
+    const fbtn=st.blocked?'<button data-testid="'+(1000+i)+'-unblock">已屏蔽</button>':'<button id="fb" aria-label="'+(following?'正在关注':'关注')+' @u'+i+'" data-testid="'+(1000+i)+(following?'-unfollow':'-follow')+'">'+(following?'正在关注':'关注')+'</button>';
+    main.innerHTML='<div style="height:500px">banner</div><div data-testid="UserName"><span>User '+i+'</span><span>@u'+i+'</span></div>'+fbtn+'<button data-testid="userActions" aria-label="更多" id="more">…</button>'+(window.__STRAY?'<div data-testid="cellInnerDiv"><div data-testid="UserCell"><button aria-label="正在关注 @someone_else" data-testid="77-unfollow">正在关注</button></div></div>':'');
     const fb=document.getElementById('fb');
     if(fb) fb.onclick=()=>{ if(!fb.getAttribute('data-testid').endsWith('-unfollow')) return;
       const sh=document.createElement('div'); sh.setAttribute('role','dialog');
@@ -63,7 +63,8 @@ function profile(main,i){
       sh.querySelector('[data-testid=confirmationSheetConfirm]').onclick=()=>{ sh.remove();
         if(window.__RL.has(i)){ const t=document.createElement('div'); t.setAttribute('data-testid','toast'); t.textContent='你目前无法取消关注更多账号，请稍后再试。'; document.body.appendChild(t); setTimeout(()=>t.remove(),3000); return; }
         GONE.add(i); fetch('/__unfollow/'+i); fb.setAttribute('data-testid',(1000+i)+'-follow'); fb.textContent='关注';
-        if(window.__REVERT.has(i)) setTimeout(()=>{ fb.setAttribute('data-testid',(1000+i)+'-unfollow'); fb.textContent='正在关注'; },500); };
+        if(window.__REVERT.has(i)) setTimeout(()=>{ GONE.delete(i); fb.setAttribute('data-testid',(1000+i)+'-unfollow'); fb.textContent='正在关注'; },500);
+        if(window.__FLICKER.has(i)){ const html=main.innerHTML; main.innerHTML='<div style="height:500px">loading</div>'; setTimeout(()=>{ if(location.pathname==='/u'+i) profile(main,i); },2200); } };
       setTimeout(()=>document.body.appendChild(sh),200); };
     document.getElementById('more').onclick=()=>{
       const m=document.createElement('div'); m.setAttribute('role','menu'); m.style.cssText='position:fixed;top:100px;right:320px;background:#fff;border:1px solid #ccc';
@@ -303,7 +304,14 @@ async def main():
         lst = await undone(); await page.evaluate(f"window.__RL=new Set(); window.__REVERT=new Set([{nid(lst[0])}])")
         await root.locator('#bulk').click()
         t = await cur_wait('已停下', 200); print('  批量2:', t)
-        check('又变回' in t and '本次已取关 0 人' in t and lst[0] in await undone(), '取关后被 X 退回时停下，不标记已处理')
+        check('仍显示「正在关注」' in t and '本次已取关 0 人' in t and lst[0] in await undone(), '取关后被 X 退回时停下，不标记已处理')
+        # D3b 取关后页面短暂重绘读不到按钮、且下方有别人的「正在关注」推荐卡 → 不能误判成被退回
+        await page.evaluate("window.__REVERT=new Set(); window.__STRAY=true")
+        h3 = (await undone())[0]; await page.evaluate(f"window.__FLICKER=new Set([{nid(h3)}])"); n_unf = len(S['unf'])
+        await root.locator(f'.row[data-h="{h3}"] [data-a="unf1"]').click()
+        t = await cur_wait('已标记为已处理', 200); print('  重绘:', t)
+        check('已取关' in t and '变回' not in t and S['unf'][n_unf:] == [nid(h3)] and h3 not in await undone(), '页面重绘/推荐卡不误报退回')
+        await page.evaluate("window.__FLICKER=new Set(); window.__STRAY=false")
         # D4 正常跑：一次最多 20 人（上一位被 X 退回、仍显示「正在关注」→ 这次照常取关）
         await page.evaluate("window.__REVERT=new Set()")
         lst = await undone(); n_unf = len(S['unf'])

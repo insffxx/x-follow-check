@@ -395,8 +395,17 @@
     if (!main) return null;
     const nameBox = main.querySelector('[data-testid="UserName"]');
     if (!nameBox || !(nameBox.textContent || '').toLowerCase().includes(handle.toLowerCase())) return null;
-    return main.querySelector('[data-testid$="-unfollow"]') || main.querySelector('[data-testid$="-follow"]');
+    // 只认这个人主页头部自己的关注按钮：X 的按钮 aria-label 带 @用户名（如「正在关注 @xxx」）；
+    // 页面下方「你可能会喜欢」等推荐卡片里别人的「正在关注」按钮不能算（曾把它误判成"取关被退回"）。
+    const btns = [...main.querySelectorAll('[data-testid$="-unfollow"], [data-testid$="-follow"]')];
+    const h = '@' + handle.toLowerCase();
+    const own = btns.find((b) => (b.getAttribute('aria-label') || '').toLowerCase().split(/\s+/).includes(h));
+    if (own) return own;
+    const cell = (b) => b.closest('[data-testid="UserCell"], [data-testid="cellInnerDiv"], aside');
+    return btns.find((b) => !cell(b)) || null;
   }
+  // 取关结果：'follow' 已取关 / 'unfollow' 仍在关注 / null 暂时读不到（页面正在重绘）
+  const followState = (name) => { const b = profileFollowBtn(name); return !b ? null : (isFollowBtn(b) ? 'follow' : 'unfollow'); };
   function clearHl() {
     document.querySelectorAll('[data-xfc-hl]').forEach((el) => { el.style.outline = ''; el.style.boxShadow = ''; el.style.outlineOffset = ''; el.removeAttribute('data-xfc-hl'); });
   }
@@ -594,9 +603,25 @@
     if (conf !== 'flipped') conf.click();
     const res = await waitFor(() => (riskSignal() && 'risk') || (isFollowBtn(profileFollowBtn(name)) && 'ok'), 8000);
     if (res !== 'ok') return { ok: false, risk: true, msg: res === 'risk' ? riskSignal() : '点了取消关注，但按钮没变成「关注」，X 可能限制了取关' };
-    await delay(1500); // X 限流时常常先显示成功、随后又变回「正在关注」
-    risk = riskSignal();
-    if (risk || !isFollowBtn(profileFollowBtn(name))) return { ok: false, risk: true, msg: risk || '取关后按钮又变回「正在关注」，X 可能限制了取关' };
+    // X 限流时常常先显示成功、随后又变回「正在关注」。观察 4 秒：读不到按钮（页面重绘）不算退回，
+    // 连续两次明确看到「正在关注」才怀疑；怀疑时重新打开主页再核一次，以 X 服务器的真实状态为准。
+    let seenUnf = 0;
+    for (let t = 0; t < 4000; t += 400) {
+      await delay(400);
+      if (!live()) return { stopped: true };
+      risk = riskSignal(); if (risk) return { ok: false, risk: true, msg: risk };
+      const s = followState(name);
+      seenUnf = s === 'unfollow' ? seenUnf + 1 : (s === 'follow' ? 0 : seenUnf);
+      if (seenUnf >= 2) break;
+    }
+    if (seenUnf >= 2 || followState(name) !== 'follow') {
+      await spaGo('/home'); await delay(1200);
+      if (!live()) return { stopped: true };
+      await spaGo('/' + name);
+      const again = await waitFor(() => !live() || followState(name), 10000);
+      if (!live()) return { stopped: true };
+      if (again !== 'follow') return { ok: false, risk: true, msg: riskSignal() || (again === 'unfollow' ? '重新打开主页核对，仍显示「正在关注」，X 没让这次取关生效，可能限制了取关' : '取关后读不到主页的关注按钮，没法确认是否成功') };
+    }
     return { ok: true, msg: '已取关' };
   }
   async function bumpCount(n) {
