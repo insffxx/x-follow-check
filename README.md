@@ -20,7 +20,7 @@
 
 ## 安装
 
-1. 下载 [`dist/x-follow-check-v1.4.0.zip`](dist/x-follow-check-v1.4.0.zip)（进去后点右上角的下载按钮）。
+1. 下载 [`dist/x-follow-check-v1.4.1.zip`](dist/x-follow-check-v1.4.1.zip)（进去后点右上角的下载按钮）。
 2. 打开 `chrome://extensions`，打开右上角「开发者模式」。
 3. 把 zip 拖进页面；如果不行，就先解压，再点「加载已解压的扩展程序」，选中含 `manifest.json` 的文件夹（这个文件夹之后不要删，也不要移动）。
 
@@ -100,7 +100,7 @@ it, and report it as spam. It handles one account at a time and stops for manual
 completion if any step's button can't be found. Abusive reporting breaks X's rules,
 so use it only on genuine spam accounts.
 
-**Install:** download `dist/x-follow-check-v1.4.0.zip`, open `chrome://extensions`, enable
+**Install:** download `dist/x-follow-check-v1.4.1.zip`, open `chrome://extensions`, enable
 Developer mode, and drag the zip in (or unzip it and use "Load unpacked").
 
 **Privacy:** results stay in `chrome.storage.local`, and nothing is uploaded. The
