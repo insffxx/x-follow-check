@@ -62,6 +62,15 @@
       if (u.followsYou) delete done['nfb:' + key];
       if (u.verified) delete done['nbv:' + key];
       users[key] = { name: u.name, handle: u.handle, url: u.url, followsYou: !!u.followsYou, verified: !!u.verified };
+      // 发帖总数（含回复、转帖）：数字没变就沿用「从何时起没变」，变了就从现在重新算。滚动方式拿不到这个数，沿用旧记录。
+      if (typeof u.posts === 'number') {
+        const same = old && old.posts === u.posts && old.postsSince;
+        users[key].posts = u.posts;
+        users[key].postsSince = same ? old.postsSince : now;
+        if (!same) delete done['idl:' + key];
+      } else if (old && typeof old.posts === 'number') {
+        users[key].posts = old.posts; users[key].postsSince = old.postsSince;
+      }
     }
     // 已不在关注列表里的人：取关事件保留，但标记为“你已取关”。
     for (const ev of events) {
@@ -79,6 +88,22 @@
       .filter(([, u]) => u.verified === false)
       .map(([key, u]) => Object.assign({ key }, u))
       .sort((a, b) => a.handle.localeCompare(b.handle));
+  }
+
+  const IDLE_DAYS = 5;
+  /** 发帖数连续 ≥ days 天没变的人（没动态时间最长的排前面）。 */
+  function inactive(data, now, days) {
+    const lim = (days || IDLE_DAYS) * 864e5;
+    return Object.entries((data && data.users) || {})
+      .filter(([, u]) => typeof u.posts === 'number' && u.postsSince && now - u.postsSince >= lim)
+      .map(([key, u]) => Object.assign({ key, idleDays: Math.floor((now - u.postsSince) / 864e5) }, u))
+      .sort((a, b) => a.postsSince - b.postsSince || a.handle.localeCompare(b.handle));
+  }
+  /** 最早开始记录发帖数的时间（没记录过返回 0）。 */
+  function postsTrackedSince(data) {
+    let t = 0;
+    for (const u of Object.values((data && data.users) || {})) if (typeof u.posts === 'number' && u.postsSince && (!t || u.postsSince < t)) t = u.postsSince;
+    return t;
   }
 
   function nonFollowers(data) {
@@ -114,11 +139,12 @@
       if (!sn || !USER_RE.test(sn)) continue;
       const rp = r.relationship_perspectives || {};
       const verified = r.is_blue_verified === true || legacy.verified === true || !!(r.verification && r.verification.verified);
+      const posts = typeof legacy.statuses_count === 'number' ? legacy.statuses_count : undefined;
       let fy = legacy.followed_by;
       if (typeof fy !== 'boolean') fy = rp.followed_by;
       out.users.push({
         key: sn.toLowerCase(), name: core.name || legacy.name || sn, handle: '@' + sn,
-        url: 'https://x.com/' + sn, followsYou: fy === true, known: typeof fy === 'boolean', verified,
+        url: 'https://x.com/' + sn, followsYou: fy === true, known: typeof fy === 'boolean', verified, posts,
       });
     }
     return out;
@@ -148,5 +174,5 @@
     return '\uFEFF' + [cols.map((c) => q(c[0])).join(','), ...rows.map((r) => cols.map((c) => q(r[c[1]])).join(','))].join('\r\n');
   }
 
-  root.XFC = { followingOwner, extractAccount, followsYou, mergeScan, nonFollowers, nonVerified, csv, parseFollowingPage, findQueryId, findBearer, missingFeatures };
+  root.XFC = { followingOwner, extractAccount, followsYou, mergeScan, nonFollowers, nonVerified, inactive, postsTrackedSince, IDLE_DAYS, csv, parseFollowingPage, findQueryId, findBearer, missingFeatures };
 })(typeof window !== 'undefined' ? window : globalThis);

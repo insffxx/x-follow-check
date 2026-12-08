@@ -1,7 +1,8 @@
 /* X 回关检查 · 页面面板
  * 扫描：优先直接读取 X 网页版自己用的「正在关注」数据（不用滚动页面）；读不到时自动改用滚动列表方式。
  * 定位：点名字直接打开对方主页并高亮「正在关注」按钮，你自己点它取关。
- * 一键取关（「没回关我」「非蓝V」）：每行可单个取关（先确认）；顶部「一键取关」一次最多 20 人、每人间隔随机 30–60 秒，
+ * 5天没动态：每次扫描顺便记下每人的发帖总数（含回复、转帖，X 本来就返回，不多发请求）；连续 5 天以上没变就列出来。
+ * 一键取关（「没回关我」「非蓝V」「5天没动态」）：每行可单个取关（先确认）；顶部「一键取关」一次最多 20 人、每人间隔随机 30–60 秒，
  *   用的是 X 主页自带的「正在关注 → 取消关注」按钮；遇到限流、验证码或取关没生效就自动停下。插件不会替你关注任何人。
  * 一键清理（仅「取关了我」）：确认后在对方主页依次点 X 自带的「从列表中添加/移除」「屏蔽」「举报→垃圾信息」，一次一人。
  */
@@ -98,7 +99,7 @@
 .cur .t{flex:1;min-width:0;font-size:13px;line-height:1.5}
 .cur b{color:#be185d}
 .tabs{display:flex;border-bottom:1px solid #eff3f4;margin-top:6px}
-.tab{flex:1;border:0;background:none;padding:11px 2px;font-size:13px;font-weight:600;color:#536471;cursor:pointer;border-bottom:3px solid transparent}
+.tab{flex:1;border:0;background:none;padding:11px 1px;font-size:12.5px;white-space:nowrap;font-weight:600;color:#536471;cursor:pointer;border-bottom:3px solid transparent}
 .tab.on{color:#0f1419;border-bottom-color:#1d9bf0}
 .tools{display:flex;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid #eff3f4}
 .tools input[type=search]{flex:1;min-width:0;border:1px solid #cfd9de;border-radius:999px;padding:6px 12px;font-size:13px;outline:none}
@@ -138,6 +139,7 @@
     <button class="tab on" data-t="nfb" id="t-nfb">没回关我</button>
     <button class="tab" data-t="unf" id="t-unf">取关了我</button>
     <button class="tab" data-t="nbv" id="t-nbv">非蓝V</button>
+    <button class="tab" data-t="idl" id="t-idl">5天没动态</button>
   </div>
   <div class="tools">
     <input type="search" id="q" placeholder="搜名字或 @用户名">
@@ -164,6 +166,8 @@
       list = X.nonFollowers(data).map((u) => Object.assign({ doneKey: 'nfb:' + u.key }, u));
     } else if (ui.tab === 'nbv') {
       list = X.nonVerified(data).map((u) => Object.assign({ doneKey: 'nbv:' + u.key }, u));
+    } else if (ui.tab === 'idl') {
+      list = X.inactive(data, Date.now()).map((u) => Object.assign({ doneKey: 'idl:' + u.key }, u));
     } else {
       const latest = new Map();
       for (const e of data.unfollowEvents || []) latest.set(e.key, e);
@@ -195,11 +199,19 @@
     $('t-unf').textContent = `取关了我（${nUnf}）`;
     const nNbv = data ? X.nonVerified(data).filter((u) => !done['nbv:' + u.key]).length : 0;
     $('t-nbv').textContent = `非蓝V（${nNbv}）`;
+    const nIdl = data ? X.inactive(data, Date.now()).filter((u) => !done['idl:' + u.key]).length : 0;
+    $('t-idl').textContent = `5天没动态（${nIdl}）`;
     shadow.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.t === ui.tab));
     renderFocus();
 
     const list = rows();
     if (!data || !data.lastScanAt) { $('list').innerHTML = `<div class="empty">${busy ? '正在读取你的关注名单…' : '点「重新扫描」开始。'}</div>`; return; }
+    if (!list.length && ui.tab === 'idl') {
+      const since = X.postsTrackedSince(data);
+      $('list').innerHTML = `<div class="empty">${!since ? '还没记录到发帖数。<br>点「重新扫描」开始记录（滚动方式扫描拿不到发帖数）。'
+        : `从 ${esc(fmt(since))} 开始记录每人的发帖数。<br>连续 ${X.IDLE_DAYS} 天发帖数没变的人会列在这里，${Date.now() - since < X.IDLE_DAYS * 864e5 ? `最早 ${esc(fmt(since + X.IDLE_DAYS * 864e5))} 后能看到结果（期间记得再扫描一次）。` : '目前没有。'}`}</div>`;
+      return;
+    }
     if (!list.length) {
       const oldData = ui.tab === 'nbv' && Object.values(data.users || {}).some((u) => u.verified === undefined);
       $('list').innerHTML = `<div class="empty">${oldData ? '这份名单是旧版本扫的，没记录蓝V。点「重新扫描」后就能看到。' : ui.tab === 'nbv' ? '你关注的人全是蓝V' : ui.tab === 'nfb' ? '没有没回关你的人 🎉' : '还没发现取关你的人。<br>第一次扫描只是记下谁关注了你；以后每次扫描，会把关注过你、现在又不关注的人列在这里。'}</div>`;
@@ -208,6 +220,7 @@
     $('list').innerHTML = list.map((r) => {
       let tag = '';
       if (ui.tab === 'nbv') tag = r.followsYou ? '<span class="tag">关注了你</span>' : '<span class="tag">没回关</span>';
+      if (ui.tab === 'idl') tag = `<span class="tag">≥${r.idleDays} 天没动态</span>` + (r.followsYou ? '' : '<span class="tag">没回关</span>');
       if (ui.tab === 'unf') {
         tag = `<span class="tag">${esc(fmt(r.at))} 发现</span>`;
         if (!r.stillFollowing) tag += '<span class="tag">你已取关</span>';
@@ -704,7 +717,7 @@
     if (!list.length) { prog('当前名单里没有要取关的人。'); return; }
     const gap = (await store.get('xfc:e2eGapMs')) || [BULK.gapMin, BULK.gapMax];
     const today = await todayCount();
-    const tabName = ui.tab === 'nbv' ? '非蓝V' : '没回关我';
+    const tabName = { nbv: '非蓝V', idl: '5天没动态' }[ui.tab] || '没回关我';
     if (!confirm(`从「${tabName}」名单${ui.q ? '（按当前搜索）' : ''}自上而下取关 ${list.length} 人：\n` +
       list.slice(0, 5).map((r) => '· ' + r.handle).join('\n') + (list.length > 5 ? `\n…等 ${list.length} 人` : '') +
       `\n\n每人间隔随机 ${Math.round(gap[0] / 1000)}–${Math.round(gap[1] / 1000)} 秒，大约要 ${Math.ceil(list.length * (gap[0] + gap[1]) / 2 / 60000)} 分钟；随时可点「停止」。` +
@@ -748,7 +761,7 @@
     if (!me || !data) return;
     const cur = (await store.get(keyOf(me.handle))) || data;
     cur.done = cur.done || {};
-    const keys = both ? ['nfb:' + key, 'unf:' + key, 'nbv:' + key] : [ui.tab + ':' + key];
+    const keys = both ? ['nfb:' + key, 'unf:' + key, 'nbv:' + key, 'idl:' + key] : [ui.tab + ':' + key];
     const on = val === undefined ? !cur.done[keys[0]] : val;
     for (const dk of keys) { if (on) cur.done[dk] = Date.now(); else delete cur.done[dk]; }
     await store.set(keyOf(me.handle), cur);
@@ -766,6 +779,10 @@
       rowsOut = X.nonVerified(data).map((u) => Object.assign({}, u, { fy: u.followsYou ? '是' : '否', st: (data.done || {})['nbv:' + u.key] ? '已处理' : '' }));
       cols = [['显示名称', 'name'], ['用户名', 'handle'], ['个人主页', 'url'], ['是否关注了你', 'fy'], ['状态', 'st']];
       name = '非蓝V';
+    } else if (ui.tab === 'idl') {
+      rowsOut = X.inactive(data, Date.now()).map((u) => Object.assign({}, u, { since: fmt(u.postsSince), fy: u.followsYou ? '是' : '否', st: (data.done || {})['idl:' + u.key] ? '已处理' : '' }));
+      cols = [['显示名称', 'name'], ['用户名', 'handle'], ['个人主页', 'url'], ['发帖总数', 'posts'], ['从这时起没新动态', 'since'], ['至少几天', 'idleDays'], ['是否关注了你', 'fy'], ['状态', 'st']];
+      name = '5天没动态';
     } else {
       rowsOut = (data.unfollowEvents || []).map((e) => Object.assign({}, e, { t: fmt(e.at) }));
       cols = [['显示名称', 'name'], ['用户名', 'handle'], ['个人主页', 'url'], ['发现时间', 't']];

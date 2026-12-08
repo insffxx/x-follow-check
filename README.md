@@ -5,6 +5,7 @@
 - **谁没有回关你**
 - **谁关注过你、后来又取关了你**（靠两次扫描对比）
 - **谁不是蓝 V**
+- **谁超过 5 天没动态**（发帖总数连续 5 天没变）
 
 然后可以：
 
@@ -20,16 +21,16 @@
 
 ## 安装
 
-1. 下载 [`dist/x-follow-check-v1.4.2.zip`](dist/x-follow-check-v1.4.2.zip)（进去后点右上角的下载按钮）。
+1. 下载 [`dist/x-follow-check-v1.5.0.zip`](dist/x-follow-check-v1.5.0.zip)（进去后点右上角的下载按钮）。
 2. 打开 `chrome://extensions`，打开右上角「开发者模式」。
 3. 把 zip 拖进页面；如果不行，就先解压，再点「加载已解压的扩展程序」，选中含 `manifest.json` 的文件夹（这个文件夹之后不要删，也不要移动）。
 
 ## 使用
 
 1. 登录 x.com，点工具栏上的扩展图标，页面里会弹出面板。第一次打开会自动扫描。
-2. 在面板里切换「没回关 / 取关了我 / 非蓝V」三个名单。
+2. 在面板里切换「没回关 / 取关了我 / 非蓝V / 5天没动态」四个名单。
 3. 点名字会跳到对方主页并高亮「正在关注」按钮。你自己点了取关之后，会自动标成已处理；再点「下一个」继续。
-4. 「没回关」和「非蓝V」名单的每一行都有红色的「一键取关」：确认后，扩展会打开对方主页，替你点「正在关注 → 取消关注」，看到按钮变回「关注」才标成已处理。
+4. 「没回关」「非蓝V」「5天没动态」名单的每一行都有红色的「一键取关」：确认后，扩展会打开对方主页，替你点「正在关注 → 取消关注」，看到按钮变回「关注」才标成已处理。
 5. 面板顶部的「一键取关」会按当前名单（包括搜索结果）从上往下取关，一次最多 20 人，每人间隔随机 10–15 秒，开始前会确认。出现以下情况会自动停下，那个人也不会被标成已处理：
    - X 提示操作太频繁或稍后再试；
    - 页面跳到验证或登录页；
@@ -40,6 +41,8 @@
 7. 名单可以导出为 CSV。
 
 「取关了我」需要扫描两次以上才有数据：第一次扫描会记下谁关注了你，之后再扫，发现不再关注你的人就会列出来。
+
+「5天没动态」也要多扫几次：每次扫描会顺便记下每个人的发帖总数（含回复、转帖；X 的接口本来就会返回，不额外发请求）。某人的发帖数从某次扫描起一直没变、并且已经超过 5 天，就会列出来，按没动态的时间从长到短排。第一次扫描只是开始记录，5 天后再扫一次才有结果。对方删了旧帖也会让数字变化，可能被当成「有动态」而漏掉；滚动方式扫描拿不到发帖数，会沿用上次的记录。
 
 ## 工作原理与隐私
 
@@ -100,7 +103,11 @@ it, and report it as spam. It handles one account at a time and stops for manual
 completion if any step's button can't be found. Abusive reporting breaks X's rules,
 so use it only on genuine spam accounts.
 
-**Install:** download `dist/x-follow-check-v1.4.2.zip`, open `chrome://extensions`, enable
+A **5 days inactive** list shows accounts whose total post count (incl. replies and reposts,
+already returned by the Following API, so no extra requests) has not changed for 5+ days.
+It needs a first scan to start tracking and another scan after 5 days.
+
+**Install:** download `dist/x-follow-check-v1.5.0.zip`, open `chrome://extensions`, enable
 Developer mode, and drag the zip in (or unzip it and use "Load unpacked").
 
 **Privacy:** results stay in `chrome.storage.local`, and nothing is uploaded. The

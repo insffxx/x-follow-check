@@ -1,4 +1,4 @@
-"""v1.4 端到端（新增场景 D 一键取关：单个 + 限速批量 ≤20、限流/回弹/停止自动停）。v1.3 端到端（含 v1.1 全部场景 + 场景 C 一键清理）：真实 Chromium 加载插件，合成 x.com 单页应用 + 合成 Following 接口。不访问真实 X。
+"""v1.5 端到端（新增场景 E「5天没动态」：按发帖总数连续 5 天没变判定）。v1.4 端到端（新增场景 D 一键取关：单个 + 限速批量 ≤20、限流/回弹/停止自动停）。v1.3 端到端（含 v1.1 全部场景 + 场景 C 一键清理）：真实 Chromium 加载插件，合成 x.com 单页应用 + 合成 Following 接口。不访问真实 X。
 场景 A：接口可用 → 不滚动页面直接读完；第二次发现取关；「去取关」直接跳主页并高亮按钮，用户点后自动标已处理；「下一个」。
 场景 B：接口 404 → 自动改用滚动列表方式。
 """
@@ -11,7 +11,7 @@ CHROME = _found[-1] if _found else None  # None = Playwright's bundled Chromium
 N = 260
 QID = 'TESTqueryId_Following1'
 BEARER = 'AAAAAAAAAAAAAAAAAAAAAtestbearer' + 'x' * 60
-S = {'follows': {i for i in range(N) if i % 3 == 0}, 'unfollowed_by_me': set(), 'api_ok': True, 'api_calls': 0, 'need_feature': True, 'auth_ok': True, 'no_spam': {6}, 'acts': [], 'dialogs': [], 'unf': []}
+S = {'follows': {i for i in range(N) if i % 3 == 0}, 'unfollowed_by_me': set(), 'api_ok': True, 'api_calls': 0, 'need_feature': True, 'auth_ok': True, 'no_spam': {6}, 'acts': [], 'dialogs': [], 'unf': [], 'posts': {i: i * 10 for i in range(N)}}
 
 QIDU = 'TESTqueryId_UserByName1'
 MAINJS = 'var a={queryId:"%s",operationName:"Following",operationType:"query"};var c={queryId:"%s",operationName:"UserByScreenName",operationType:"query"};var b="%s";' % (QID, QIDU, BEARER)
@@ -108,9 +108,9 @@ def api_body(req_url):
     entries = []
     for i in page:
         r = {'__typename': 'User', 'rest_id': str(1000 + i), 'core': {'name': 'User %d' % i, 'screen_name': 'u%d' % i},
-             'relationship_perspectives': {'followed_by': i in S['follows'], 'following': True}, 'legacy': {}, 'is_blue_verified': i % 4 == 0}
+             'relationship_perspectives': {'followed_by': i in S['follows'], 'following': True}, 'legacy': {'statuses_count': S['posts'][i]}, 'is_blue_verified': i % 4 == 0}
         if i % 7 == 0:  # 旧字段位置
-            r = {'__typename': 'User', 'rest_id': str(1000 + i), 'legacy': {'name': 'User %d' % i, 'screen_name': 'u%d' % i, 'followed_by': i in S['follows'], 'verified': i % 4 == 0}}
+            r = {'__typename': 'User', 'rest_id': str(1000 + i), 'legacy': {'name': 'User %d' % i, 'screen_name': 'u%d' % i, 'followed_by': i in S['follows'], 'verified': i % 4 == 0, 'statuses_count': S['posts'][i]}}
         entries.append({'entryId': 'user-%d' % (1000 + i), 'content': {'itemContent': {'user_results': {'result': r}}}})
     nxt = start + len(page)
     entries.append({'entryId': 'cursor-bottom-x', 'content': {'cursorType': 'Bottom', 'value': str(nxt) if nxt < len(ids) else str(start)}})
@@ -276,8 +276,33 @@ async def main():
         t3 = await root.locator('#t-nbv').inner_text()
         check(f'（{sum(1 for i in range(N) if i % 4 and i not in (250, 3))}）' in t3, '滚动方式也能识别蓝V（u3 已清理计入已处理）: ' + t3)
 
-        # 场景 D：一键取关（单个 + 限速批量，最多 20 人，遇限流/回弹/停止就停）
+        # 场景 E：5天没动态（发帖总数连续 5 天没变）
         sw = ctx.service_workers[0] if ctx.service_workers else await ctx.wait_for_event('serviceworker')
+        await root.locator('.tab[data-t="idl"]').click()
+        t = await root.locator('#t-idl').inner_text(); em = await root.locator('#list').inner_text()
+        check('（0）' in t and '开始记录' in em and '后能看到结果' in em, f'刚开始记录时不误报，提示何时出结果: {t} / {em[:40]}')
+        # 模拟过了 6 天：把记录时间往前拨 6 天；u9、u12 期间发了新帖
+        await sw.evaluate("""new Promise(r=>chrome.storage.local.get('xfc:tester',v=>{const d=v['xfc:tester'];
+          for(const u of Object.values(d.users)) if(u.postsSince) u.postsSince-=6*864e5; chrome.storage.local.set({'xfc:tester':d},r)}))""")
+        S['posts'][9] += 1; S['posts'][12] += 1; S['api_ok'] = True
+        await root.locator('#scan').click(); await asyncio.sleep(0.5); await wait_idle(root)
+        await root.locator('.tab[data-t="idl"]').click()
+        t = await root.locator('#t-idl').inner_text(); idl = await root.locator('.row .hd2').all_inner_texts()
+        keys = [re.match(r'@u(\d+)', r).group(1) for r in idl]
+        print('  5天没动态:', t, idl[:2])
+        check('（256）' in t and len(idl) == 256 and '9' not in keys and '12' not in keys and '250' not in keys and '3' not in keys,
+              '发了新帖的 u9/u12 不在名单，已取关的 u250、已处理的 u3 不算: ' + t)
+        check(all('≥6 天没动态' in r for r in idl) and any('没回关' in r for r in idl), '每行标出至少几天没动态、是否回关')
+        check(await root.locator('#bulk').is_visible() and await root.locator('.row [data-a="unf1"]').count() == 256, '「5天没动态」名单可单个/批量一键取关')
+        await root.locator('.row').first.locator('[data-a="done"]').click(); await asyncio.sleep(0.3)
+        check('（255）' in await root.locator('#t-idl').inner_text(), '点「已处理」计数减 1')
+        async with page.expect_download() as dl:
+            await root.locator('#csv').click()
+        csvp = await (await dl.value).path(); body = open(csvp, encoding='utf-8-sig', newline='').read()
+        check('5天没动态' in (await dl.value).suggested_filename and '发帖总数' in body and '至少几天' in body and body.count('\r\n') == 257, f'导出表格含发帖总数、没动态天数（含已处理共 257 行）: {body.count(chr(13)+chr(10))} {body[:120]!r}')
+        await root.locator('.tab[data-t="nfb"]').click()
+
+        # 场景 D：一键取关（单个 + 限速批量，最多 20 人，遇限流/回弹/停止就停）
         await sw.evaluate("new Promise(r=>chrome.storage.local.set({'xfc:e2eGapMs':[300,600]},r))")
         async def undone():
             return await root.locator('.row:not(.done)').evaluate_all("els=>els.map(e=>e.dataset.h)")
