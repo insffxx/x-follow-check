@@ -174,5 +174,90 @@
     return '\uFEFF' + [cols.map((c) => q(c[0])).join(','), ...rows.map((r) => cols.map((c) => q(r[c[1]])).join(','))].join('\r\n');
   }
 
-  root.XFC = { followingOwner, extractAccount, followsYou, mergeScan, nonFollowers, nonVerified, inactive, postsTrackedSince, IDLE_DAYS, csv, parseFollowingPage, findQueryId, findBearer, missingFeatures };
+  // ---------- 回帖排名 ----------
+  /** X 搜索的 since: 用 UTC 日期（含当天），取 sinceTs 所在那天。 */
+  function sinceDate(ts) { return new Date(ts).toISOString().slice(0, 10); }
+
+  function tweetAuthor(r) {
+    let u = r && r.core && r.core.user_results && r.core.user_results.result;
+    if (u && u.__typename === 'UserWithVisibilityResults' && u.user) u = u.user;
+    if (!u) return null;
+    const sn = (u.core && u.core.screen_name) || (u.legacy && u.legacy.screen_name);
+    if (!sn || !USER_RE.test(sn)) return null;
+    return { key: sn.toLowerCase(), handle: '@' + sn, name: (u.core && u.core.name) || (u.legacy && u.legacy.name) || sn };
+  }
+  /**
+   * 解析 X 网页版「SearchTimeline」接口的一页（最新）。
+   * 返回 {ok:是否认出时间线结构, tweets:[{id,key,handle,name,at}], bottom:下一页游标或null}
+   */
+  function parseSearchPage(json) {
+    const out = { ok: false, tweets: [], bottom: null };
+    const tl = json && json.data && json.data.search_by_raw_query && json.data.search_by_raw_query.search_timeline &&
+      json.data.search_by_raw_query.search_timeline.timeline;
+    const instructions = (tl && tl.instructions) || null;
+    if (!Array.isArray(instructions)) return out;
+    out.ok = true;
+    const entries = [];
+    for (const ins of instructions) {
+      if (Array.isArray(ins.entries)) entries.push(...ins.entries);
+      if (ins.entry) entries.push(ins.entry);
+    }
+    const take = (ic) => {
+      let r = ic && ic.tweet_results && ic.tweet_results.result;
+      if (r && r.__typename === 'TweetWithVisibilityResults' && r.tweet) r = r.tweet;
+      if (!r || !(r.legacy || r.rest_id)) return;
+      const a = tweetAuthor(r);
+      if (!a) return;
+      const id = String(r.rest_id || (r.legacy && r.legacy.id_str) || '');
+      const at = Date.parse((r.legacy && r.legacy.created_at) || '') || 0;
+      if (id) out.tweets.push(Object.assign({ id, at }, a));
+    };
+    for (const e of entries) {
+      const c = (e && e.content) || {};
+      if (c.cursorType === 'Bottom' || /^cursor-bottom/.test(e.entryId || '')) { out.bottom = c.value || null; continue; }
+      if (c.itemContent) take(c.itemContent);
+      if (Array.isArray(c.items)) for (const it of c.items) take(it && it.item && it.item.itemContent);
+    }
+    return out;
+  }
+
+  /** 页面上一条帖子（article[data-testid=tweet]）→ {id,key,handle,name,at}；滚动后备方式用。 */
+  function tweetFromArticle(article, origin) {
+    const a = extractAccount(article, origin);
+    const tm = article.querySelector('time[datetime]');
+    const link = tm && tm.closest('a[href*="/status/"]');
+    const m = link && (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
+    if (!a || !m) return null;
+    return { id: m[1], key: a.key, handle: a.handle, name: a.name, at: Date.parse(tm.getAttribute('datetime')) || 0 };
+  }
+
+  /** 回帖按作者计数：tweets → {key:{n,last,name,handle}} */
+  function countReplies(tweets) {
+    const counts = {};
+    for (const t of tweets) {
+      const c = counts[t.key] || (counts[t.key] = { n: 0, last: 0, name: t.name, handle: t.handle });
+      c.n++; if (t.at > c.last) c.last = t.at;
+    }
+    return counts;
+  }
+
+  /**
+   * 你关注的人的回帖排名（没回过的记 0 条）。
+   * rank：按条数从高到低的并列名次（条数相同名次相同）。order: 'desc' 从高到低 / 'asc' 从低到高。
+   */
+  function replyRanking(data, rep, order) {
+    const counts = (rep && rep.counts) || {};
+    const list = Object.entries((data && data.users) || {}).map(([key, u]) => {
+      const c = counts[key];
+      return Object.assign({ key }, u, { replies: c ? c.n : 0, lastReply: c ? c.last : 0 });
+    });
+    list.sort((a, b) => b.replies - a.replies || b.lastReply - a.lastReply || a.handle.localeCompare(b.handle));
+    let rank = 0;
+    list.forEach((r, i) => { if (i === 0 || r.replies !== list[i - 1].replies) rank = i + 1; r.rank = rank; });
+    if (order === 'asc') list.sort((a, b) => a.replies - b.replies || a.lastReply - b.lastReply || a.handle.localeCompare(b.handle));
+    return list;
+  }
+
+  root.XFC = { followingOwner, extractAccount, followsYou, mergeScan, nonFollowers, nonVerified, inactive, postsTrackedSince, IDLE_DAYS, csv, parseFollowingPage, findQueryId, findBearer, missingFeatures,
+    sinceDate, parseSearchPage, tweetFromArticle, countReplies, replyRanking };
 })(typeof window !== 'undefined' ? window : globalThis);

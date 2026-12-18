@@ -5,6 +5,8 @@
  * 一键取关（「没回关我」「非蓝V」「5天没动态」）：每行可单个取关（先确认）；顶部「一键取关」一次最多 20 人、每人间隔随机 30–60 秒，
  *   用的是 X 主页自带的「正在关注 → 取消关注」按钮；遇到限流、验证码或取关没生效就自动停下。插件不会替你关注任何人。
  * 一键清理（仅「取关了我」）：确认后在对方主页依次点 X 自带的「从列表中添加/移除」「屏蔽」「举报→垃圾信息」，一次一人。
+ * 回帖排名：用 X 搜索「to:我」读最近 7/30/90 天回复我的帖子（只读），按作者计数，和关注名单对上；没回过的记 0 条，可切换从高到低/从低到高。
+ *   搜索接口读不了时，自动改为打开搜索页滚动读取。
  */
 (() => {
   'use strict';
@@ -19,6 +21,7 @@
   const nap = (ms) => (document.hidden ? bgSleep(ms) : delay(ms));
   const SCROLL = { maxRounds: 2500, idleLimit: 12, intervalMs: 1050 };
   const API = { pageSize: 100, gapMs: 900, maxPages: 120 };
+  const REP = { pageSize: 20, gapMs: 1200, maxPages: 250, days: [7, 30, 90] };
   // 批量取关：X 规则禁止批量/激进取关，这里刻意限量、限速，出任何异常立即停。
   const BULK = { max: 20, gapMin: 10000, gapMax: 15000 }; // 主人 2026-12-02 要求 10–15 秒一个
   const DEFAULT_BEARER = 'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
@@ -43,7 +46,8 @@
     responsive_web_enhance_cards_enabled: false,
   };
 
-  const ui = { tab: 'nfb', q: '', hideDone: true, open: false };
+  const ui = { tab: 'nfb', q: '', hideDone: true, open: false, repDays: 30, repOrder: 'desc' };
+  let rep = null;          // 回帖统计结果 {at, days, sinceTs, total, counts, complete, method, reason}
   let job = null;          // {kind, stop}
   let data = null;         // 当前账号的保存数据
   let me = null;           // 当前登录账号 {handle, id}
@@ -98,8 +102,8 @@
 .cur.show{display:flex}
 .cur .t{flex:1;min-width:0;font-size:13px;line-height:1.5}
 .cur b{color:#be185d}
-.tabs{display:flex;border-bottom:1px solid #eff3f4;margin-top:6px}
-.tab{flex:1;border:0;background:none;padding:11px 1px;font-size:12.5px;white-space:nowrap;font-weight:600;color:#536471;cursor:pointer;border-bottom:3px solid transparent}
+.tabs{display:flex;border-bottom:1px solid #eff3f4;margin-top:6px;padding:0 4px}
+.tab{flex:1;border:0;background:none;padding:11px 1px;font-size:12px;white-space:nowrap;font-weight:600;color:#536471;cursor:pointer;border-bottom:3px solid transparent}
 .tab.on{color:#0f1419;border-bottom-color:#1d9bf0}
 .tools{display:flex;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid #eff3f4}
 .tools input[type=search]{flex:1;min-width:0;border:1px solid #cfd9de;border-radius:999px;padding:6px 12px;font-size:13px;outline:none}
@@ -117,6 +121,13 @@
 .sm.cl{border-color:#f4212e;background:#f4212e;color:#fff;font-weight:600}
 .sm:disabled{opacity:.45;cursor:default}
 .btn.red{background:#f4212e;border-color:#f4212e;color:#fff}
+.rtools{display:none;gap:8px;align-items:center;padding:8px 12px 0}
+.rtools.show{display:flex}
+.rtools select{border:1px solid #cfd9de;border-radius:999px;padding:5px 8px;font-size:12.5px;background:#fff;color:#0f1419;outline:none}
+.rmeta{display:none;padding:6px 12px 8px;font-size:12px;color:#536471;line-height:1.55;border-bottom:1px solid #eff3f4}
+.rmeta.show{display:block}
+.rk{width:30px;flex:none;text-align:center;font-size:13px;font-weight:700;color:#536471}
+.tag.hot{background:#e8f5fd;color:#1d9bf0;font-weight:600}
 .empty{padding:28px 16px;text-align:center;color:#536471;font-size:13px;line-height:1.7}
 </style>
 <button class="fab" id="fab">回关检查</button>
@@ -140,10 +151,17 @@
     <button class="tab" data-t="unf" id="t-unf">取关了我</button>
     <button class="tab" data-t="nbv" id="t-nbv">非蓝V</button>
     <button class="tab" data-t="idl" id="t-idl">5天没动态</button>
+    <button class="tab" data-t="rep" id="t-rep">回帖排名</button>
   </div>
+  <div class="rtools" id="rtools">
+    <select id="rdays" title="统计多长时间内的回帖"><option value="7">近 7 天</option><option value="30" selected>近 30 天</option><option value="90">近 90 天</option></select>
+    <button class="sm" id="rord" title="切换排序">从高到低 ↓</button>
+    <button class="btn pri" id="rscan" style="padding:5px 12px;font-size:12.5px">统计回帖</button>
+  </div>
+  <div class="rmeta" id="rmeta"></div>
   <div class="tools">
     <input type="search" id="q" placeholder="搜名字或 @用户名">
-    <label><input type="checkbox" id="hide" checked>隐藏已处理</label>
+    <label id="hidel"><input type="checkbox" id="hide" checked>隐藏已处理</label>
   </div>
   <div class="list" id="list"></div>
 </div>`;
@@ -162,6 +180,11 @@
     if (!data) return [];
     const q = ui.q.trim().toLowerCase();
     let list;
+    if (ui.tab === 'rep') {
+      list = X.replyRanking(data, rep, ui.repOrder);
+      if (q) list = list.filter((r) => (r.name + ' ' + r.handle).toLowerCase().includes(q));
+      return list;
+    }
     if (ui.tab === 'nfb') {
       list = X.nonFollowers(data).map((u) => Object.assign({ doneKey: 'nfb:' + u.key }, u));
     } else if (ui.tab === 'nbv') {
@@ -185,11 +208,11 @@
     if (me && data && data.lastScanAt) meta += ` · 上次扫描 ${esc(fmt(data.lastScanAt))}，共关注 ${data.lastScanCount} 人${data.lastScanComplete ? '' : '（没扫完整）'}`;
     $('meta').innerHTML = meta;
     $('warn').innerHTML = data && data.lastScanAt && !data.lastScanComplete ? '<div class="warn">上次扫描没走完，名单可能不全，建议点「重新扫描」。</div>' : '';
-    const busy = !!job && job.kind === 'scan';
+    const busy = !!job && (job.kind === 'scan' || job.kind === 'rep');
     $('scan').disabled = busy || !me;
     $('stop').disabled = !job;
     $('csv').disabled = !data || !data.lastScanAt;
-    $('bulk').style.display = ui.tab === 'unf' ? 'none' : '';
+    $('bulk').style.display = ui.tab === 'unf' || ui.tab === 'rep' ? 'none' : '';
     $('bulk').disabled = !!job || !data || !data.lastScanAt || !me;
     $('next').disabled = !!job && (job.kind === 'bulk' || job.kind === 'unf1');
     const done = (data && data.done) || {};
@@ -202,10 +225,20 @@
     const nIdl = data ? X.inactive(data, Date.now()).filter((u) => !done['idl:' + u.key]).length : 0;
     $('t-idl').textContent = `5天没动态（${nIdl}）`;
     shadow.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.t === ui.tab));
+    const isRep = ui.tab === 'rep';
+    $('rtools').classList.toggle('show', isRep);
+    $('rmeta').classList.toggle('show', isRep);
+    $('hidel').style.display = isRep ? 'none' : '';
+    $('rdays').value = String(ui.repDays);
+    $('rord').textContent = ui.repOrder === 'asc' ? '从低到高 ↑' : '从高到低 ↓';
+    $('rscan').disabled = !!job || !me || !data || !data.lastScanAt;
+    $('rdays').disabled = !!job && job.kind === 'rep';
     renderFocus();
 
     const list = rows();
+    if (isRep) $('rmeta').innerHTML = repMeta();
     if (!data || !data.lastScanAt) { $('list').innerHTML = `<div class="empty">${busy ? '正在读取你的关注名单…' : '点「重新扫描」开始。'}</div>`; return; }
+    if (isRep) { renderRep(list); return; }
     if (!list.length && ui.tab === 'idl') {
       const since = X.postsTrackedSince(data);
       $('list').innerHTML = `<div class="empty">${!since ? '还没记录到发帖数。<br>点「重新扫描」开始记录（滚动方式扫描拿不到发帖数）。'
@@ -232,6 +265,33 @@
   ${ui.tab === 'unf' ? (!r.done ? '<button class="sm cl" data-a="clean" title="从你的列表中移除 + 屏蔽 + 举报为垃圾信息（会先让你确认）"' + (job && job.kind === 'clean' ? ' disabled' : '') + '>一键清理</button>' : '<button class="sm go" data-a="go">去取关</button>')
     : (!r.done ? '<button class="sm cl" data-a="unf1" title="打开主页并替你点「正在关注 → 取消关注」（会先让你确认）"' + (job && (job.kind === 'bulk' || job.kind === 'unf1') ? ' disabled' : '') + '>一键取关</button>' : '<button class="sm go" data-a="go">去主页</button>')}
   <button class="sm" data-a="done">${r.done ? '撤销' : '已处理'}</button>
+</div>`;
+    }).join('');
+  }
+
+  function fmtDay(t) { return t ? new Date(t).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }) : '—'; }
+  function repMeta() {
+    if (job && job.kind === 'rep') return '正在统计回复你的帖子…';
+    if (!rep) return `统计最近 ${ui.repDays} 天里，你关注的人各回复了你多少条（用 X 搜索「to:你」，只读）。先选时间范围，再点「统计回帖」。`;
+    const all = X.replyRanking(data, rep, 'desc');
+    const mine = all.reduce((s, r) => s + r.replies, 0);
+    const k = all.filter((r) => r.replies > 0).length;
+    let t = `近 ${rep.days} 天（${esc(fmtDay(rep.sinceTs))} 起）共收到 <b>${rep.total}</b> 条回帖，其中你关注的人回了 <b>${mine}</b> 条；<b>${k}</b> 人回过你，<b>${all.length - k}</b> 人没回过。统计于 ${esc(fmt(rep.at))}`;
+    if (!rep.complete) t += `<br>⚠️ 没统计完整（${esc(rep.reason || '')}），数字可能偏少。`;
+    if (rep.days !== ui.repDays) t += `<br>你选的是近 ${ui.repDays} 天，点「统计回帖」更新。`;
+    return t;
+  }
+  function renderRep(list) {
+    if (!rep) { $('list').innerHTML = `<div class="empty">${job && job.kind === 'rep' ? '正在统计…' : '还没统计过。<br>点上面的「统计回帖」开始。'}</div>`; return; }
+    if (!list.length) { $('list').innerHTML = '<div class="empty">没有符合搜索的人</div>'; return; }
+    $('list').innerHTML = list.map((r) => {
+      const tag = (r.replies ? `<span class="tag hot">${r.replies} 条回帖</span><span class="tag">最近 ${esc(fmtDay(r.lastReply))}</span>` : '<span class="tag">0 条</span>')
+        + (r.followsYou ? '' : '<span class="tag">没回关</span>');
+      const cur = focus && focus.key === r.key;
+      return `<div class="row${cur ? ' cur1' : ''}" data-k="${esc(r.key)}" data-d="rep:${esc(r.key)}" data-h="${esc(r.handle)}">
+  <div class="rk">${r.rank}</div>
+  <div class="who" data-a="go" title="打开主页"><div class="nm">${esc(r.name)}</div><div class="hd2">${esc(r.handle)}${tag}</div></div>
+  <button class="sm go" data-a="go">去主页</button>
 </div>`;
     }).join('');
   }
@@ -436,6 +496,150 @@
     }
   }
 
+  // ---------- 回帖排名：读最近 N 天回复我的帖子（只读） ----------
+  const repKey = (h) => 'xfc:rep:' + String(h).toLowerCase();
+  async function searchPage(api, rawQuery, cursor) {
+    const features = Object.assign({}, FEATURES, api.features || {});
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const vars = { rawQuery, count: REP.pageSize, querySource: 'typed_query', product: 'Latest' };
+      if (cursor) vars.cursor = cursor;
+      const url = `/i/api/graphql/${api.queryId}/SearchTimeline?variables=${encodeURIComponent(JSON.stringify(vars))}&features=${encodeURIComponent(JSON.stringify(features))}`;
+      const r = await fetch(url, { credentials: 'include', headers: {
+        authorization: 'Bearer ' + api.bearer, 'x-csrf-token': cookie('ct0') || '',
+        'x-twitter-active-user': 'yes', 'x-twitter-auth-type': 'OAuth2Session', 'x-twitter-client-language': 'zh-cn', 'content-type': 'application/json' } });
+      if (r.status === 429) {
+        const reset = +r.headers.get('x-rate-limit-reset');
+        const wait = reset ? Math.min(16 * 60, Math.max(5, reset - Date.now() / 1000)) : 60;
+        for (let s = Math.ceil(wait); s > 0 && !job.stop; s--) { prog(`X 限制了搜索频率，${s} 秒后自动继续…`, job.pct); await nap(1000); }
+        if (job.stop) throw new Error('stopped');
+        continue;
+      }
+      const text = await r.text();
+      if (r.status === 400) {
+        const miss = X.missingFeatures(text);
+        if (miss.length) { miss.forEach((f) => { features[f] = true; }); api.features = Object.assign(api.features || {}, Object.fromEntries(miss.map((f) => [f, true]))); continue; }
+      }
+      if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { status: r.status });
+      let json; try { json = JSON.parse(text); } catch { throw new Error('返回内容不是数据'); }
+      const page = X.parseSearchPage(json);
+      if (!page.ok) throw new Error((json.errors && json.errors[0] && json.errors[0].message) || '认不出搜索结果的格式');
+      return page;
+    }
+    throw new Error('多次重试仍失败');
+  }
+
+  async function repliesApi(who, sinceTs, rawQuery) {
+    let api = await discover(false, 'SearchTimeline');
+    if (!api) throw new Error('没找到 X 的搜索接口');
+    const seen = new Map(); const self = who.handle.toLowerCase();
+    let cursor = null, pages = 0, complete = false;
+    while (pages < REP.maxPages && !job.stop) {
+      let page;
+      try { page = await searchPage(api, rawQuery, cursor); } catch (e) {
+        if (pages === 0 && (e.status === 404 || e.status === 400) && !api.retried) { api = await discover(true, 'SearchTimeline'); if (!api) throw e; api.retried = true; continue; }
+        throw e;
+      }
+      pages++;
+      let fresh = 0, older = false;
+      for (const t of page.tweets) {
+        if (t.at && t.at < sinceTs) { older = true; continue; }
+        if (seen.has(t.id)) continue;
+        fresh++;
+        if (t.key !== self) seen.set(t.id, t);
+      }
+      job.pct = Math.min(95, 5 + pages * 3);
+      prog(`正在统计回帖：已读到 ${seen.size} 条…`, job.pct);
+      if (older || !page.tweets.length || !fresh || !page.bottom || page.bottom === cursor) { complete = true; break; }
+      cursor = page.bottom;
+      await nap(REP.gapMs);
+    }
+    if (api.features) await store.set('xfc:api:SearchTimeline', Object.assign({}, api, { retried: undefined }));
+    if (job.stop) return { seen, complete: false, reason: '你手动停止了' };
+    return { seen, complete, reason: complete ? '读取完成' : '达到读取上限' };
+  }
+
+  // 后备：打开搜索页（最新）滚动读取
+  async function repliesScroll(who, sinceTs, rawQuery) {
+    const back = location.pathname + location.search;
+    await spaGo('/search?q=' + encodeURIComponent(rawQuery) + '&src=typed_query&f=live');
+    const arts = () => { const m = mainCol(); return m ? [...m.querySelectorAll('article[data-testid="tweet"]')] : []; };
+    const empty = () => { const m = mainCol(); return !!(m && m.querySelector('[data-testid="emptyState"]')); };
+    for (let i = 0; i < 15 && !job.stop && !arts().length && !empty(); i++) await nap(1000);
+    const seen = new Map(); const self = who.handle.toLowerCase();
+    if (!arts().length) {
+      const none = empty();
+      spaBack(back);
+      if (none) return { seen, complete: true, reason: '读取完成' };
+      throw new Error(job.stop ? 'stopped' : '搜索页没打开');
+    }
+    let older = false;
+    const capture = () => {
+      let added = 0;
+      for (const el of arts()) {
+        const t = X.tweetFromArticle(el, location.origin);
+        if (!t) continue;
+        if (t.at && t.at < sinceTs) { older = true; continue; }
+        if (!seen.has(t.id)) { added++; if (t.key !== self) seen.set(t.id, t); else seen.set(t.id, null); }
+      }
+      return added;
+    };
+    const se = document.scrollingElement || document.documentElement;
+    window.scrollTo(0, 0); await nap(1000);
+    let idle = 0, complete = false, reason = '达到读取上限';
+    for (let round = 1; round <= SCROLL.maxRounds; round++) {
+      if (job.stop) { reason = '你手动停止了'; break; }
+      if (location.pathname !== '/search') { reason = '页面离开了搜索结果'; break; }
+      const a1 = capture();
+      const top = se.scrollTop, h = se.scrollHeight;
+      window.scrollBy(0, Math.max(450, Math.floor(innerHeight * 0.8)));
+      await nap(SCROLL.intervalMs);
+      const a2 = capture();
+      if (older) { complete = true; reason = '读取完成'; break; }
+      const bottom = se.scrollTop + innerHeight >= se.scrollHeight - 70;
+      idle = (bottom && se.scrollTop <= top + 2 && se.scrollHeight <= h + 2 && a1 + a2 === 0) ? idle + 1 : 0;
+      prog(`（搜索页方式）已读到 ${[...seen.values()].filter(Boolean).length} 条回帖${idle ? `，确认到底 ${idle}/8` : ''}`, null);
+      if (idle >= 8) { complete = true; reason = '已读到搜索结果底部'; break; }
+    }
+    window.scrollTo(0, 0);
+    for (const [k, v] of [...seen]) if (!v) seen.delete(k);
+    spaBack(back);
+    return { seen, complete, reason };
+  }
+  function spaBack(path) { if (path && location.pathname + location.search !== path) { history.pushState({}, '', path); window.dispatchEvent(new PopStateEvent('popstate', { state: {} })); } }
+
+  async function scanReplies() {
+    if (job) return;
+    const who = whoAmI();
+    if (!who) { prog('没识别到登录账号，请先登录 X。'); return; }
+    if (!data || !data.lastScanAt) { prog('先点「重新扫描」读一次关注名单，再统计回帖。'); return; }
+    me = who;
+    const days = ui.repDays, now = Date.now(), sinceTs = now - days * 864e5;
+    const rawQuery = `to:${who.handle} since:${X.sinceDate(sinceTs)}`;
+    job = { kind: 'rep', stop: false, pct: 3 };
+    prog(`正在统计近 ${days} 天回复你的帖子…`, 3);
+    render();
+    try {
+      let res = null, method = 'api';
+      try { res = await repliesApi(who, sinceTs, rawQuery); } catch (e) {
+        if (e.message === 'stopped' || job.stop) res = { seen: new Map(), complete: false, reason: '你手动停止了' };
+        else { prog(`搜索接口没读成功（${e.message}），改用搜索页滚动读取…`); await delay(1200); }
+      }
+      if (!res) { method = 'scroll'; res = await repliesScroll(who, sinceTs, rawQuery); }
+      if (res.reason === '你手动停止了' && !res.seen.size) throw new Error('已停止，没有保存');
+      const tweets = [...res.seen.values()];
+      const out = { at: now, days, sinceTs, total: tweets.length, counts: X.countReplies(tweets), complete: !!res.complete, method, reason: res.reason };
+      await store.set(repKey(who.handle), out);
+      rep = out;
+      const k = X.replyRanking(data, rep, 'desc').filter((r) => r.replies > 0).length;
+      prog(`${res.reason}：近 ${days} 天共 ${tweets.length} 条回帖，你关注的人里 ${k} 人回过你` + (res.complete ? '' : '（结果不完整）'), null);
+    } catch (e) {
+      prog(e && e.message === 'stopped' ? '已停止，没有保存' : '统计失败：' + (e && e.message || e), null);
+    } finally {
+      job = null;
+      render();
+    }
+  }
+
   // ---------- 直接定位：打开对方主页并高亮「正在关注」按钮 ----------
   function profileFollowBtn(handle) {
     const main = document.querySelector('[data-testid="primaryColumn"]');
@@ -458,7 +662,7 @@
   }
   async function go(key, handle) {
     const token = {};
-    if (job && job.kind === 'scan') { prog('正在扫描，扫完再去取关。'); return; }
+    if (job && (job.kind === 'scan' || job.kind === 'rep')) { prog('正在扫描，扫完再去取关。'); return; }
     if (job) job.stop = true;
     job = { kind: 'go', stop: false, token };
     focus = { key, handle, state: 'wait' };
@@ -588,7 +792,7 @@
   }
 
   async function clean(key, handle) {
-    if (job && job.kind === 'scan') { prog('正在扫描，扫完再处理。'); return; }
+    if (job && (job.kind === 'scan' || job.kind === 'rep')) { prog('正在扫描，扫完再处理。'); return; }
     const name = handle.replace(/^@/, '');
     if (!confirm(`对 @${name} 依次执行：\n1. 从你的列表中移除\n2. 屏蔽（会自动互相取关）\n3. 举报为垃圾信息\n\n只建议用在互关后又取关的营销号上。确定吗？`)) return;
     if (job) job.stop = true;
@@ -712,7 +916,7 @@
   }
 
   async function bulkUnfollow() {
-    if (job || ui.tab === 'unf') return;
+    if (job || ui.tab === 'unf' || ui.tab === 'rep') return;
     const list = rows().filter((r) => !r.done).slice(0, BULK.max);
     if (!list.length) { prog('当前名单里没有要取关的人。'); return; }
     const gap = (await store.get('xfc:e2eGapMs')) || [BULK.gapMin, BULK.gapMax];
@@ -771,7 +975,12 @@
   function exportCsv() {
     if (!data) return;
     let rowsOut, cols, name;
-    if (ui.tab === 'nfb') {
+    if (ui.tab === 'rep') {
+      if (!rep) { prog('还没统计回帖，先点「统计回帖」。'); return; }
+      rowsOut = X.replyRanking(data, rep, ui.repOrder).map((u) => Object.assign({}, u, { last: u.lastReply ? fmt(u.lastReply) : '', fy: u.followsYou ? '是' : '否' }));
+      cols = [['名次', 'rank'], ['显示名称', 'name'], ['用户名', 'handle'], ['个人主页', 'url'], ['回帖条数', 'replies'], ['最近一次回帖', 'last'], ['是否关注了你', 'fy']];
+      name = `回帖排名_近${rep.days}天`;
+    } else if (ui.tab === 'nfb') {
       rowsOut = X.nonFollowers(data).map((u) => Object.assign({}, u, { st: (data.done || {})['nfb:' + u.key] ? '已处理' : '' }));
       cols = [['显示名称', 'name'], ['用户名', 'handle'], ['个人主页', 'url'], ['状态', 'st']];
       name = '没回关我';
@@ -802,7 +1011,13 @@
     $('panel').classList.add('open');
     me = whoAmI() || me;
     for (let i = 0; i < 20 && !me; i++) { await delay(500); me = whoAmI(); }
-    if (me) data = (await store.get(keyOf(me.handle))) || null;
+    if (me) {
+      data = (await store.get(keyOf(me.handle))) || null;
+      rep = (await store.get(repKey(me.handle))) || null;
+      const pref = (await store.get('xfc:repPrefs')) || {};
+      if (REP.days.includes(pref.days)) ui.repDays = pref.days;
+      if (pref.order === 'asc' || pref.order === 'desc') ui.repOrder = pref.order;
+    }
     render();
     if (me && (!data || !data.lastScanAt) && !job) scan();
   }
@@ -816,6 +1031,10 @@
   $('next').onclick = () => { const n = nextTarget(); if (n) go(n.key, n.handle); else { focus = null; prog('这一页的人都处理完了。'); render(); } };
   $('q').oninput = (e) => { ui.q = e.target.value; render(); };
   $('hide').onchange = (e) => { ui.hideDone = e.target.checked; render(); };
+  const savePrefs = () => store.set('xfc:repPrefs', { days: ui.repDays, order: ui.repOrder });
+  $('rdays').onchange = (e) => { ui.repDays = +e.target.value; savePrefs(); render(); };
+  $('rord').onclick = () => { ui.repOrder = ui.repOrder === 'asc' ? 'desc' : 'asc'; savePrefs(); render(); $('list').scrollTop = 0; };
+  $('rscan').onclick = scanReplies;
   shadow.querySelectorAll('.tab').forEach((t) => { t.onclick = () => { ui.tab = t.dataset.t; render(); }; });
   $('list').addEventListener('click', async (e) => {
     const b = e.target.closest('[data-a]');

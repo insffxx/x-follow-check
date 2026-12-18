@@ -1,8 +1,8 @@
-"""v1.5 端到端（新增场景 E「5天没动态」：按发帖总数连续 5 天没变判定）。v1.4 端到端（新增场景 D 一键取关：单个 + 限速批量 ≤20、限流/回弹/停止自动停）。v1.3 端到端（含 v1.1 全部场景 + 场景 C 一键清理）：真实 Chromium 加载插件，合成 x.com 单页应用 + 合成 Following 接口。不访问真实 X。
+"""v1.6 端到端（新增场景 F「回帖排名」：合成 SearchTimeline 接口 + 搜索页滚动后备）。v1.5 端到端（新增场景 E「5天没动态」：按发帖总数连续 5 天没变判定）。v1.4 端到端（新增场景 D 一键取关：单个 + 限速批量 ≤20、限流/回弹/停止自动停）。v1.3 端到端（含 v1.1 全部场景 + 场景 C 一键清理）：真实 Chromium 加载插件，合成 x.com 单页应用 + 合成 Following 接口。不访问真实 X。
 场景 A：接口可用 → 不滚动页面直接读完；第二次发现取关；「去取关」直接跳主页并高亮按钮，用户点后自动标已处理；「下一个」。
 场景 B：接口 404 → 自动改用滚动列表方式。
 """
-import asyncio, json, pathlib, re, sys, tempfile, urllib.parse
+import asyncio, datetime, json, os, pathlib, re, sys, tempfile, time, urllib.parse
 from playwright.async_api import async_playwright
 
 EXT = pathlib.Path(__file__).resolve().parent.parent / 'ext'
@@ -14,7 +14,61 @@ BEARER = 'AAAAAAAAAAAAAAAAAAAAAtestbearer' + 'x' * 60
 S = {'follows': {i for i in range(N) if i % 3 == 0}, 'unfollowed_by_me': set(), 'api_ok': True, 'api_calls': 0, 'need_feature': True, 'auth_ok': True, 'no_spam': {6}, 'acts': [], 'dialogs': [], 'unf': [], 'posts': {i: i * 10 for i in range(N)}}
 
 QIDU = 'TESTqueryId_UserByName1'
-MAINJS = 'var a={queryId:"%s",operationName:"Following",operationType:"query"};var c={queryId:"%s",operationName:"UserByScreenName",operationType:"query"};var b="%s";' % (QID, QIDU, BEARER)
+QIDS = 'TESTqueryId_SearchTL01'
+MAINJS = 'var a={queryId:"%s",operationName:"Following",operationType:"query"};var c={queryId:"%s",operationName:"UserByScreenName",operationType:"query"};var d={queryId:"%s",operationName:"SearchTimeline",operationType:"query"};var b="%s";' % (QID, QIDU, QIDS, BEARER)
+
+# 回帖排名的合成数据：u{i} 回复了 tester 若干条，时间分布在最近 40 天（都落在半点，避开统计边界）；另有没关注的陌生人和自己回自己
+T0 = time.time()
+TW = []
+def _mk_tweets():
+    tid = 5000
+    for i in range(N):
+        c = 0 if i % 5 == 0 else (i * 7) % 4 + (1 if i % 9 == 0 else 0)
+        for k in range(c):
+            h = (i * 13 + k * 29) % (40 * 24) + 0.5
+            tid += 1; TW.append({'id': str(tid), 'sn': 'u%d' % i, 'name': 'User %d' % i, 'at': T0 - h * 3600})
+    for k in range(5):
+        tid += 1; TW.append({'id': str(tid), 'sn': 'stranger1', 'name': 'Stranger', 'at': T0 - (k * 50 + 3.5) * 3600})
+    for k in range(3):
+        tid += 1; TW.append({'id': str(tid), 'sn': 'tester', 'name': 'Me', 'at': T0 - (k * 40 + 5.5) * 3600})
+    TW.sort(key=lambda t: -t['at'])
+_mk_tweets()
+S.update({'search_ok': True, 'search_calls': 0})
+
+def tw_since(q):
+    m = re.search(r'since:(\d{4}-\d{2}-\d{2})', q); assert m and 'to:tester' in q, q
+    t = datetime.datetime.strptime(m.group(1), '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc).timestamp()
+    return [x for x in TW if x['at'] >= t]
+
+def expected_counts(days, keys):
+    lim = time.time() - days * 86400
+    c = {}
+    for x in TW:
+        if x['at'] >= lim and x['sn'] in keys: c[x['sn']] = c.get(x['sn'], 0) + 1
+    return {k: c.get(k, 0) for k in keys}, sum(1 for x in TW if x['at'] >= lim and x['sn'] != 'tester')
+
+def search_body(req_url):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(req_url).query)
+    v = json.loads(q['variables'][0]); f = json.loads(q['features'][0])
+    if S['need_feature'] and 'brand_new_feature_x' not in f:
+        return 400, json.dumps({'errors': [{'message': 'The following features cannot be null: brand_new_feature_x'}]})
+    assert v.get('product') == 'Latest', v
+    lst = tw_since(v['rawQuery']); start = int(v.get('cursor') or 0); page = lst[start:start + v['count']]
+    ents = []
+    for x in page:
+        i = int(x['sn'][1:]) if re.match(r'u\d+$', x['sn']) else -1
+        user = {'__typename': 'User', 'rest_id': '1', 'core': {'name': x['name'], 'screen_name': x['sn']}}
+        if i % 7 == 0: user = {'__typename': 'User', 'rest_id': '1', 'legacy': {'name': x['name'], 'screen_name': x['sn']}}
+        created = datetime.datetime.fromtimestamp(x['at'], datetime.timezone.utc).strftime('%a %b %d %H:%M:%S +0000 %Y')
+        tw = {'__typename': 'Tweet', 'rest_id': x['id'], 'core': {'user_results': {'result': user}}, 'legacy': {'created_at': created, 'in_reply_to_screen_name': 'tester', 'full_text': '@tester hi'}}
+        if i % 11 == 0: tw = {'__typename': 'TweetWithVisibilityResults', 'tweet': tw}
+        ents.append({'entryId': 'tweet-' + x['id'], 'content': {'entryType': 'TimelineTimelineItem', 'itemContent': {'itemType': 'TimelineTweet', 'tweet_results': {'result': tw}}}})
+    bottom = {'entryId': 'cursor-bottom-' + str(start + len(page)), 'content': {'entryType': 'TimelineTimelineCursor', 'cursorType': 'Bottom', 'value': str(start + len(page))}}
+    if start == 0:
+        ins = [{'type': 'TimelineAddEntries', 'entries': ents + [{'entryId': 'cursor-top-0', 'content': {'cursorType': 'Top', 'value': 'top'}}, bottom]}]
+    else:  # 真实 X 翻页时游标放在 TimelineReplaceEntry 里
+        ins = [{'type': 'TimelineAddEntries', 'entries': ents}, {'type': 'TimelineReplaceEntry', 'entry_id_to_replace': 'cursor-bottom-x', 'entry': bottom}]
+    return 200, json.dumps({'data': {'search_by_raw_query': {'search_timeline': {'timeline': {'instructions': ins}}}}})
 
 APP = r"""<!doctype html><html><head><meta charset=utf-8><title>synthetic x</title>
 <script src="https://abs.twimg.com/responsive-web/client-web/main.test123.js"></script>
@@ -29,6 +83,7 @@ function route(){
   const p=location.pathname; const main=document.getElementById('main'); main.innerHTML='';
   let m=p.match(/^\/tester\/following$/); if(m) return following(main);
   m=p.match(/^\/u(\d+)$/); if(m) return profile(main,+m[1]);
+  if(p==='/search') return search(main);
   main.innerHTML='<div>home</div>';
 }
 function following(main){
@@ -47,6 +102,21 @@ function following(main){
     if(scrollY+innerHeight>=loaded*80-100&&loaded<ids.length) setTimeout(()=>{loaded=Math.min(ids.length,loaded+30);render();},300);
   }
   window.onscroll=render; render();
+}
+const TW=__TW__;
+function search(main){
+  const q=new URLSearchParams(location.search).get('q')||''; const m=q.match(/since:(\d{4}-\d{2}-\d{2})/);
+  const t0=m?Date.parse(m[1]+'T00:00:00Z')/1000:0; const lst=TW.filter(x=>q.includes('to:tester')&&x.at>=t0);
+  if(!lst.length){ main.innerHTML='<div data-testid="emptyState">No results</div>'; return; }
+  let shown=0; const box=document.createElement('div'); main.appendChild(box);
+  function more(){ if(location.pathname!=='/search') return; const end=Math.min(lst.length,shown+20);
+    for(;shown<end;shown++){ const x=lst[shown]; const a=document.createElement('article'); a.setAttribute('data-testid','tweet'); a.style.cssText='height:110px;border-bottom:1px solid #eee';
+      const iso=new Date(x.at*1000).toISOString();
+      a.innerHTML='<div data-testid="User-Name"><a href="/'+x.sn+'"><span>'+x.name+'</span></a><a href="/'+x.sn+'" tabindex="-1"><span>@'+x.sn+'</span></a><a href="/'+x.sn+'/status/'+x.id+'"><time datetime="'+iso+'">t</time></a></div><div>Replying to @tester</div>'
+        +(shown%6===0?'<div role="link"><div data-testid="User-Name"><a href="/quoted_guy"><span>Q</span></a><a href="/quoted_guy" tabindex="-1"><span>@quoted_guy</span></a><a href="/quoted_guy/status/1"><time datetime="2020-01-01T00:00:00Z">q</time></a></div></div>':'');
+      box.appendChild(a); } }
+  window.onscroll=()=>{ if(location.pathname==='/search' && scrollY+innerHeight>=document.body.scrollHeight-150 && shown<lst.length) setTimeout(more,300); };
+  more();
 }
 const PST={}; window.__NO_SPAM=new Set(__NOSPAM__); window.__RL=new Set(); window.__REVERT=new Set(); window.__FLICKER=new Set(); window.__STRAY=false; window.__STUCK=new Set();
 function act(p){ fetch('/__act/'+p); }
@@ -96,7 +166,7 @@ addEventListener('popstate',route); route();
 </script></body></html>"""
 
 def app_html():
-    return APP.replace('__N__', str(N)).replace('__F__', json.dumps(sorted(S['follows']))).replace('__G__', json.dumps(sorted(S['unfollowed_by_me']))).replace('__NOSPAM__', json.dumps(sorted(S['no_spam'])))
+    return APP.replace('__TW__', json.dumps([{'id': x['id'], 'sn': x['sn'], 'name': x['name'], 'at': x['at']} for x in TW])).replace('__N__', str(N)).replace('__F__', json.dumps(sorted(S['follows']))).replace('__G__', json.dumps(sorted(S['unfollowed_by_me']))).replace('__NOSPAM__', json.dumps(sorted(S['no_spam'])))
 
 def api_body(req_url):
     q = urllib.parse.parse_qs(urllib.parse.urlparse(req_url).query)
@@ -127,6 +197,80 @@ async def wait_idle(root, sec=240):
         if not await root.locator('#scan').is_disabled(): return
     raise SystemExit('FAIL 等待扫描超时')
 
+async def wait_rep(root, sec=300):
+    for _ in range(sec * 2):
+        await asyncio.sleep(0.5)
+        if not await root.locator('#rscan').is_disabled(): return
+    raise SystemExit('FAIL 等待回帖统计超时')
+
+async def rep_rows(root):
+    out = []
+    for r in await root.locator('.row').evaluate_all("els=>els.map(e=>({h:e.dataset.h, rk:e.querySelector('.rk').textContent, t:e.querySelector('.hd2 .tag').textContent}))"):
+        m = re.search(r'(\d+) 条', r['t'])
+        out.append((r['h'].lstrip('@'), int(m.group(1)) if m else None, int(r['rk'])))
+    return out
+
+async def scenario_f(page, root, sw, errors):
+    # 场景 F：回帖排名
+    keys = set(await sw.evaluate("new Promise(r=>chrome.storage.local.get('xfc:tester',v=>r(Object.keys(v['xfc:tester'].users))))"))
+    await root.locator('.tab[data-t="rep"]').click()
+    em = await root.locator('#list').inner_text()
+    check(await root.locator('#rtools').is_visible() and not await root.locator('#bulk').is_visible() and not await root.locator('#hidel').is_visible() and '还没统计过' in em,
+          '「回帖排名」标签：显示统计工具栏，隐藏批量取关和「隐藏已处理」，未统计时有提示')
+    path0 = urllib.parse.urlparse(page.url).path
+    S['search_calls'] = 0
+    await root.locator('#rscan').click(); await asyncio.sleep(0.5); await wait_rep(root)
+    exp, total = expected_counts(30, keys)
+    prog = await root.locator('#prog').inner_text(); meta = await root.locator('#rmeta').inner_text(); print('  回帖1:', prog, '|', meta[:90])
+    rows = await rep_rows(root)
+    got = {h: n for h, n, _ in rows}
+    check('读取完成' in prog and got == exp, f'近 30 天每人回帖条数与合成数据一致（{sum(exp.values())} 条，{sum(1 for v in exp.values() if v)} 人）')
+    check(f'共收到 {total} 条回帖' in meta and f'你关注的人回了 {sum(exp.values())} 条' in meta, '汇总：总回帖含陌生人、不含自己回自己')
+    check('stranger1' not in got and 'tester' not in got and 'quoted_guy' not in got, '没关注的人、自己不进排名')
+    ns = [n for _, n, _ in rows]
+    check(ns == sorted(ns, reverse=True) and ns[0] == max(exp.values()), '默认从高到低')
+    ranks_ok = all(rk == 1 + sum(1 for v in ns if v > n) for _, n, rk in rows)
+    check(ranks_ok, '名次按条数并列计算（条数相同名次相同）')
+    check(urllib.parse.urlparse(page.url).path == path0 and S['search_calls'] <= -(-total // 20) + 3, f'接口方式不跳页面，按页读取（{S["search_calls"]} 次请求）')
+    await root.locator('#rord').click(); await asyncio.sleep(0.3)
+    rows2 = await rep_rows(root); ns2 = [n for _, n, _ in rows2]
+    check(ns2 == sorted(ns2) and ns2[0] == 0 and '从低到高' in await root.locator('#rord').inner_text() and len(rows2) == len(keys), '切换后从低到高，0 条的排最前，人数不变')
+    await root.locator('#q').fill('u1'); await asyncio.sleep(0.2)
+    rq = await rep_rows(root); await root.locator('#q').fill('')
+    check(rq and all('u1' in h for h, _, _ in rq), '搜索框可过滤排名')
+    async with page.expect_download() as dl:
+        await root.locator('#csv').click()
+    body = open(await (await dl.value).path(), encoding='utf-8-sig', newline='').read()
+    check('回帖排名_近30天' in (await dl.value).suggested_filename and '回帖条数' in body and body.count('\r\n') == len(keys), f'导出回帖排名表格（{body.count(chr(13)+chr(10))} 行数据）')
+    # 7 天
+    await root.locator('#rdays').select_option('7'); await asyncio.sleep(0.2)
+    check('点「统计回帖」更新' in await root.locator('#rmeta').inner_text(), '换了时间范围会提示重新统计')
+    await root.locator('#rscan').click(); await asyncio.sleep(0.5); await wait_rep(root)
+    exp7, _ = expected_counts(7, keys); got7 = {h: n for h, n, _ in await rep_rows(root)}
+    check(got7 == exp7 and sum(exp7.values()) < sum(exp.values()), f'近 7 天统计正确（{sum(exp7.values())} 条）')
+    # 重开页面：排序和天数记住，结果还在
+    await page.goto('https://x.com/home'); await page.wait_for_selector('#xfc-root', state='attached')
+    await root.locator('#fab').click(); await asyncio.sleep(1.5)
+    await root.locator('.tab[data-t="rep"]').click(); await asyncio.sleep(0.3)
+    got7b = {h: n for h, n, _ in await rep_rows(root)}
+    check(await root.locator('#rdays').input_value() == '7' and '从低到高' in await root.locator('#rord').inner_text() and got7b == exp7, '刷新后记住天数、排序，统计结果还在')
+    # 搜索接口不可用 → 搜索页滚动读取
+    S['search_ok'] = False
+    await root.locator('#rdays').select_option('30'); await root.locator('#rord').click(); await asyncio.sleep(0.2)
+    await root.locator('#rscan').click(); await asyncio.sleep(0.5); await wait_rep(root, 400)
+    prog = await root.locator('#prog').inner_text(); print('  回帖2:', prog)
+    exp, _ = expected_counts(30, keys); got = {h: n for h, n, _ in await rep_rows(root)}
+    bad = {k: (got.get(k), v) for k, v in exp.items() if got.get(k) != v}
+    check(got == exp and ('已读到搜索结果底部' in prog or '读取完成' in prog), f'接口读不了时改用搜索页滚动，结果一致（不一致 {len(bad)} 人 {list(bad.items())[:3]}）')
+    check(urllib.parse.urlparse(page.url).path == '/home', '滚动读完自动回到原来的页面')
+    method = await sw.evaluate("new Promise(r=>chrome.storage.local.get('xfc:rep:tester',v=>r(v['xfc:rep:tester'].method)))")
+    check(method == 'scroll', '这次确实走的是搜索页滚动方式: ' + str(method))
+    await root.locator('.tab[data-t="rep"]').click(); await asyncio.sleep(0.3)
+    await page.screenshot(path=str(pathlib.Path(tempfile.gettempdir()) / 'xfc-rep-tab.png'))
+    S['search_ok'] = True
+    check(not errors, '页面无报错 ' + str(errors))
+    await root.locator('.tab[data-t="nfb"]').click()
+
 async def main():
     profile = tempfile.mkdtemp(prefix='xfc-profile-')
     async with async_playwright() as p:
@@ -145,6 +289,13 @@ async def main():
                 sn = json.loads(urllib.parse.parse_qs(urllib.parse.urlparse(u).query)['variables'][0])['screen_name']
                 i = int(sn.lstrip('u')); fol = i not in S['unfollowed_by_me'] and i not in (set(S['unf']) - S.setdefault('reverted', set()))
                 return await r.fulfill(status=200, content_type='application/json', body=json.dumps({'data': {'user': {'result': {'__typename': 'User', 'rest_id': str(1000 + i), 'legacy': {'screen_name': sn}, 'relationship_perspectives': {'following': fol}}}}}))
+            if u.startswith('https://x.com/i/api/graphql/') and QIDS in u:
+                S['search_calls'] += 1
+                h = r.request.headers
+                if h.get('authorization') != 'Bearer ' + BEARER or h.get('x-csrf-token') != 'csrf123': bad_headers.append(u); return await r.fulfill(status=403, body='{}')
+                if not S['search_ok']: return await r.fulfill(status=404, body='')
+                st, body = search_body(u)
+                return await r.fulfill(status=st, content_type='application/json', body=body)
             if u.startswith('https://x.com/__revert/'):
                 S.setdefault('reverted', set()).add(int(u.rsplit('/', 1)[1])); return await r.fulfill(status=200, body='ok')
             if u.startswith('https://x.com/i/api/graphql/'):
@@ -190,6 +341,11 @@ async def main():
         rows = await root.locator('.row .hd2').all_inner_texts()
         check(len(rows) == nfb and not any('sidebar_suggest' in r for r in rows) and '@u0' not in rows, '名单不含关注了你的人和侧栏推荐')
         check('（0）' in await root.locator('#t-unf').inner_text(), '首次扫描不误报取关')
+        if os.environ.get('XFC_REP_ONLY'):
+            sw = ctx.service_workers[0] if ctx.service_workers else await ctx.wait_for_event('serviceworker')
+            await scenario_f(page, root, sw, errors)
+            await page.screenshot(path=str(pathlib.Path(tempfile.gettempdir()) / 'xfc-rep.png'))
+            await ctx.close(); print('ALL PASS (F only)'); return
         nbv = sum(1 for i in range(N) if i % 4)
         await root.locator('.tab[data-t="nbv"]').click()
         t = await root.locator('#t-nbv').inner_text(); nb_rows = await root.locator('.row .hd2').all_inner_texts()
@@ -376,6 +532,7 @@ async def main():
         check('你点了停止' in t and len(S['unf']) - n_unf in (2, 3), f'点停止后不再继续（本次 {len(S["unf"]) - n_unf} 人）')
         check(not await root.locator('#bulk').is_disabled(), '停止后可以再次开始')
         check(not errors, '页面无报错 ' + str(errors))
+        await scenario_f(page, root, sw, errors)
         await page.evaluate("history.pushState({},'','/home'); dispatchEvent(new PopStateEvent('popstate'))")
         await asyncio.sleep(0.6)
         await page.screenshot(path=str(EXT.parent / 'panel-v11.png'))
